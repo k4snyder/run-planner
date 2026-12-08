@@ -1,0 +1,59 @@
+name: Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: ${{ matrix.os }} · Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.9"
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: CLI install/doctor/uninstall smoke test (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          TMPHOME=$(mktemp -d)
+          RUNPLAN_USER_HOME="$TMPHOME" ./bin/runplan --version
+          RUNPLAN_USER_HOME="$TMPHOME" ./bin/runplan install --all
+          RUNPLAN_USER_HOME="$TMPHOME" "$TMPHOME/.local/bin/runplan" doctor --no-probes
+          RUNPLAN_USER_HOME="$TMPHOME" "$TMPHOME/.local/bin/runplan" uninstall --purge
+          rm -rf "$TMPHOME"
+      - name: CLI install/doctor/uninstall smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "rp-smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $env:RUNPLAN_USER_HOME = $tmp
+          python bin/runplan --version
+          python bin/runplan install --all
+          & "$tmp\.local\bin\runplan.cmd" doctor --no-probes
+          & "$tmp\.local\bin\runplan.cmd" uninstall --purge
+          Remove-Item -Recurse -Force $tmp

@@ -1,0 +1,470 @@
+"""Zero-cost usage probes (parallel), cache, manual budgets, and rolling burn-rate pace."""
+from concurrent.futures import ThreadPoolExecutor
+import configparser
+import datetime as dt
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from . import cache_path, config_dir
+from .picks import cli_binary
+
+CACHE_TTL = 300           # seconds
+STALE_BUDGET_DAYS = 7
+HISTORY_LIMIT = 60        # rolling probe snapshots for burn-rate estimates
+HISTORY_WINDOW_S = 21600  # 6 hours lookback
+MIN_PACE_SPAN_S = 300     # require >= 5 min between snapshots before projecting rate
+
+
+def _atomic_write(path, text):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def fmt_duration(seconds):
+    if seconds is None or seconds < 0:
+        return ""
+    mins = int(round(seconds / 60.0))
+    if mins < 60:
+        return f"{max(1, mins)}m"
+    hours = mins / 60.0
+    if hours < 48:
+        h = int(hours)
+        m = mins - h * 60
+        return f"{h}h {m}m" if (h < 10 and m >= 5) else f"{hours:.0f}h"
+    days = int(hours // 24)
+    rem_h = int(round(hours - days * 24))
+    return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+
+
+def iso_to_ts(s):
+    if not s:
+        return None
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        ts = t.timestamp()
+        return ts if ts > 86400 else None  # ignore Unix epoch placeholder (1970-01-01)
+    except ValueError:
+        return None
+
+
+def fmt_reset(val, now_ts=None):
+    if not val:
+        return ""
+    if isinstance(val, (int, float)):
+        now = time.time() if now_ts is None else now_ts
+        delta = val - now
+        return f"resets in {fmt_duration(delta)}" if delta > 0 else "resetting"
+    s = str(val).strip()
+    ts = iso_to_ts(s)
+    if ts is not None:
+        now = time.time() if now_ts is None else now_ts
+        delta = ts - now
+        return f"resets in {fmt_duration(delta)}" if delta > 0 else "resetting"
+    return s if s.lower().startswith("resets") else f"resets {s}"
+
+
+# ---------------------------------------------------------------- probes
+# Each probe returns {"windows": {name: pct_left}, "details": {name: [...]}, "credits": float|None, "note": str}
+
+def parse_claude_usage(text):
+    windows, details = {}, {}
+    pat = r"Current (week|session)[^(\n]*\(([^)]+)\)\s*[:\-]\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?(resets [^\n·(]+))?"
+    for m in re.finditer(pat, text, re.I):
+        kind, label, used = m.group(1).lower(), m.group(2).strip(), float(m.group(3))
+        left = round(100.0 - used, 1)
+        reset = (m.group(4) or "").strip()
+        windows[label] = left
+        details.setdefault(label, []).append({"label": kind, "left": left, "reset": reset})
+    for m in re.finditer(r"Current session\s*[:\-]\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?(resets [^\n·(]+))?", text, re.I):
+        left = round(100.0 - float(m.group(1)), 1)
+        reset = (m.group(2) or "").strip()
+        windows["session"] = left
+        details["session"] = [{"label": "5h", "left": left, "reset": reset}]
+    if not windows:
+        raise ValueError("no '% used' lines in claude /usage output")
+    return {"windows": windows, "details": details, "credits": None, "note": ""}
+
+
+def probe_claude():
+    exe = shutil.which("claude") or "claude"
+    out = subprocess.run([exe, "-p", "/usage", "--output-format", "json"],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         timeout=60, stdin=subprocess.DEVNULL)
+    if out.returncode != 0:
+        raise RuntimeError(f"claude /usage exited {out.returncode}")
+    return parse_claude_usage(json.loads(out.stdout).get("result") or "")
+
+
+def parse_agy_usage(data):
+    windows, details = {}, {}
+    for g in data["command"]["data"]["groups"]:
+        buckets = []
+        for b in g["buckets"]:
+            left = round(b["remaining_fraction"] * 100.0, 1)
+            buckets.append({"label": b.get("window") or b.get("id", "?"), "left": left,
+                            "reset": b.get("reset_time") or ""})
+        if buckets:
+            windows[g["name"]] = min(b["left"] for b in buckets)
+            details[g["name"]] = buckets
+    return {"windows": windows, "details": details, "credits": None, "note": ""}
+
+
+def probe_agy():
+    exe = shutil.which("agy") or "agy"
+    out = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+    if out.returncode != 0:
+        raise RuntimeError(f"agy usage exited {out.returncode}")
+    return parse_agy_usage(json.loads(out.stdout))
+
+
+def parse_codex_limits(result):
+    rl = result["rateLimits"]
+    windows, details = {}, {}
+    for key, label in (("primary", "5h"), ("secondary", "weekly")):
+        w = rl.get(key)
+        if w:
+            left = round(100.0 - float(w["usedPercent"]), 1)
+            windows[label] = left
+            details[label] = [{"label": label, "left": left, "reset": w.get("resetsAt")}]
+    cr = rl.get("credits") or {}
+    credits = float(cr["balance"]) if cr.get("hasCredits") and cr.get("balance") is not None else 0.0
+    unlimited = bool(cr.get("unlimited"))
+    if unlimited:
+        credits = "unlimited"
+    note = "plan limit reached, running on credits" if not result.get("ordinaryUsageAllowed", True) else ""
+    return {"windows": windows, "details": details, "credits": credits, "note": note}
+
+
+def probe_codex(timeout=20):
+    """Ask `codex app-server` (JSON-RPC over stdio) for account/rateLimits/read (cross-platform)."""
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"clientInfo": {"name": "runplan", "version": "0.2"}}},
+        {"jsonrpc": "2.0", "method": "initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"},
+    ]
+    exe = shutil.which("codex") or "codex"
+    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in p.stdout:
+                q.put(line)
+        except OSError:
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    try:
+        p.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
+        p.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = q.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 2:
+                if "error" in msg:
+                    raise RuntimeError(msg["error"].get("message", "codex error"))
+                return parse_codex_limits(msg["result"])
+        raise TimeoutError("codex app-server gave no rate limits")
+    finally:
+        for stream in (p.stdin, p.stdout):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
+        p.kill()
+        p.wait()
+
+
+PROBES = {"claude": probe_claude, "agy": probe_agy, "codex": probe_codex}
+
+
+# ---------------------------------------------------------------- history / pace
+
+def history_path():
+    return cache_path().with_name("history.jsonl")
+
+
+def load_history(path=None):
+    p = Path(path) if path else history_path()
+    if not p.exists():
+        return []
+    rows = []
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            continue
+    return rows
+
+
+def record_history(states, now_ts=None, path=None):
+    p = Path(path) if path else history_path()
+    now = time.time() if now_ts is None else now_ts
+    rows = load_history(p)
+    if rows and now - rows[-1].get("ts", 0) < 60:
+        return rows
+    snap = {}
+    for n, s in states.items():
+        cr = s["credits"] if isinstance(s["credits"], (int, float)) else None
+        if s["left"] is not None or cr not in (None, 0.0):
+            snap[n] = {"left": s["left"], "credits": cr}
+    if not snap:
+        return rows
+    rows.append({"ts": round(now, 1), "pools": snap})
+    rows = rows[-HISTORY_LIMIT:]
+    _atomic_write(p, "".join(json.dumps(r, allow_nan=False) + "\n" for r in rows))
+    return rows
+
+
+def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
+    """Estimate burn rate and ETA to reserve/floor from passive probe snapshots."""
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - HISTORY_WINDOW_S
+    cr = state.get("credits")
+    use_credits = (state["left"] == 0.0 and isinstance(cr, (int, float))
+                   and cr > 0 and "min_credits" in pool_cfg)
+    key = "credits" if use_credits else "left"
+    cur = state.get(key)
+    if not isinstance(cur, (int, float)):
+        return ""
+    pts = []
+    for r in history:
+        ts = r.get("ts", 0)
+        val = (r.get("pools") or {}).get(pool_name, {}).get(key)
+        if ts >= cutoff and ts < now and isinstance(val, (int, float)):
+            pts.append((ts, float(val)))
+    if not pts:
+        return ""
+    prev = cur
+    anchor = None
+    for ts, val in reversed(pts):
+        if val + 1e-6 < prev:  # window reset upward
+            break
+        anchor = (ts, val)
+        prev = val
+    if not anchor:
+        return ""
+    dt_s = now - anchor[0]
+    drop = anchor[1] - cur
+    if dt_s < MIN_PACE_SPAN_S or drop < 0.5:
+        return ""
+    rate_hr = drop / (dt_s / 3600.0)
+    floor = pool_cfg["min_credits"] if use_credits else pool_cfg["reserve"]
+    unit = "credits/hr" if use_credits else "%/hr"
+    rate_str = f"{rate_hr:.1f} {unit}" if rate_hr < 100 else f"{rate_hr:,.0f} {unit}"
+    rem = cur - floor
+    if rem <= 0:
+        return f"burn ~{rate_str} (at floor)"
+    eta = fmt_duration((rem / rate_hr) * 3600.0)
+    label = f"{floor:,.0f} floor" if use_credits else f"{floor:.0f}% reserve"
+    return f"burn ~{rate_str} -> hits {label} in ~{eta}"
+
+
+def _run_one(fn):
+    try:
+        return fn()
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def read_probes(names, fresh=False, probes=None, installed_fn=None):
+    probes = probes or PROBES
+    installed_fn = installed_fn or (lambda b: shutil.which(b) is not None)
+    cp = cache_path()
+    now = time.time()
+    cache = {}
+    if not fresh and cp.exists():
+        try:
+            cache = json.loads(cp.read_text(encoding="utf-8"))
+        except ValueError:
+            cache = {}
+    out, to_run = {}, []
+    for n in sorted(set(names)):
+        if not installed_fn(n):
+            out[n] = {"not_installed": True}
+            continue
+        entry = cache.get(n)
+        entry_ts = entry.get("_ts", cp.stat().st_mtime if cp.exists() else 0) if isinstance(entry, dict) else 0
+        if (entry and "error" not in entry and not entry.get("not_installed")
+                and now - entry_ts < CACHE_TTL):
+            out[n] = entry
+        else:
+            to_run.append(n)
+    if to_run:
+        if len(to_run) == 1:
+            res = _run_one(probes[to_run[0]])
+            res["_ts"] = round(now, 1)
+            out[to_run[0]] = res
+        else:
+            with ThreadPoolExecutor(max_workers=len(to_run)) as pool:
+                futs = {n: pool.submit(_run_one, probes[n]) for n in to_run}
+                for n, f in futs.items():
+                    res = f.result()
+                    res["_ts"] = round(now, 1)
+                    out[n] = res
+        merged = {**cache, **out}
+        _atomic_write(cp, json.dumps(merged, allow_nan=False))
+    return out
+
+
+# ---------------------------------------------------------------- budgets
+
+def budgets_path():
+    return config_dir() / "budgets.ini"
+
+
+def load_budgets():
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(budgets_path(), encoding="utf-8")
+    return {s: dict(cp[s]) for s in cp.sections()}
+
+
+def set_budget(pool, left):
+    val = float(left)
+    if not math.isfinite(val) or val < 0 or val > 100:
+        raise SystemExit(f"budget: percent must be between 0 and 100, got {left!r}")
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(budgets_path(), encoding="utf-8")
+    if not cp.has_section(pool):
+        cp.add_section(pool)
+    cp[pool]["left"] = str(val)
+    cp[pool]["set_on"] = dt.date.today().isoformat()
+    bp = budgets_path()
+    bp.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".budgets.", dir=str(bp.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            cp.write(f)
+        os.replace(tmp, bp)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_budget_left(b):
+    try:
+        val = float(b["left"])
+        return val if math.isfinite(val) else None
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+# ---------------------------------------------------------------- pool state
+
+def pool_states(picks, fresh=False, probes=None, budgets=None, today=None, installed_fn=None,
+                history=None, now_ts=None):
+    """-> {pool: {"left", "credits", "source", "warn", "installed", "windows", "pace"}}"""
+    today = today or dt.date.today()
+    now = time.time() if now_ts is None else now_ts
+    installed_fn = installed_fn or (lambda b: shutil.which(b) is not None)
+    budgets = load_budgets() if budgets is None else budgets
+    names = [p["probe"] for p in picks["pools"].values() if p.get("probe", "manual") not in ("manual", "unlimited")]
+    readings = read_probes(names, fresh=fresh, probes=probes, installed_fn=installed_fn) if names else {}
+    states = {}
+    for name, p in picks["pools"].items():
+        kind = p.get("probe", "manual")
+        st = {"left": None, "credits": None, "source": kind, "type": p.get("type", ""),
+              "warn": "", "installed": True, "windows": [], "pace": ""}
+        if kind == "unlimited":
+            bins = {cli_binary(m.get("cmd")) for m in picks["models"].values() if m.get("pool") == name}
+            if bins and not any(installed_fn(b) for b in bins if b):
+                st["installed"], st["source"] = False, "not installed"
+            else:
+                st["left"], st["source"] = 100.0, "unlimited"
+        elif kind == "manual":
+            bins = {cli_binary(m.get("cmd")) for m in picks["models"].values() if m.get("pool") == name}
+            if bins and not any(installed_fn(b) for b in bins if b):
+                st["installed"], st["source"] = False, "not installed"
+            elif name in budgets:
+                b = budgets[name]
+                val = _parse_budget_left(b)
+                if val is None:
+                    st["warn"] = f"invalid budget value for {name}; reset with `runplan budget {name} <percent>`"
+                else:
+                    st["left"] = val
+                    st["source"] = f"manual, set {b.get('set_on', '?')}"
+                    try:
+                        age = (today - dt.date.fromisoformat(b["set_on"])).days
+                        if age > STALE_BUDGET_DAYS:
+                            st["warn"] = f"budget is {age} days old"
+                    except (KeyError, ValueError):
+                        pass
+            else:
+                st["warn"] = f"no budget set (runplan budget {name} <percent>)"
+        else:
+            r = readings.get(kind, {})
+            if r.get("not_installed"):
+                st["installed"], st["source"] = False, "not installed"
+            elif "error" in r:
+                st["warn"] = f"usage check failed: {r['error']}"
+                if name in budgets:
+                    val = _parse_budget_left(budgets[name])
+                    if val is not None:
+                        st["left"] = val
+                        st["source"] = f"manual fallback, set {budgets[name].get('set_on', '?')}"
+            else:
+                wins = r["windows"]
+                wanted = p["windows"] or list(wins)
+                missing = [w for w in wanted if w not in wins]
+                found = [wins[w] for w in wanted if w in wins]
+                st["left"] = min(found) if found else None
+                st["credits"] = r.get("credits")
+                dets = r.get("details") or {}
+                for w in wanted:
+                    for item in dets.get(w, []):
+                        lbl = f"{w} {item['label']}" if len(wanted) > 1 and item["label"] != w else item["label"]
+                        st["windows"].append({"label": lbl, "left": item["left"],
+                                              "reset": fmt_reset(item.get("reset"), now)})
+                if missing:
+                    st["warn"] = "no reading for " + ", ".join(missing)
+                if r.get("note"):
+                    st["warn"] = (st["warn"] + "; " if st["warn"] else "") + r["note"]
+        states[name] = st
+    hist = load_history() if history is None else history
+    for name, st in states.items():
+        if st["installed"]:
+            st["pace"] = compute_pace(hist, name, st, picks["pools"][name], now)
+    if history is None and probes is None:
+        record_history(states, now)
+    return states

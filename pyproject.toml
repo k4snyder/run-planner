@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "run-planner"
+version = "0.2.0"
+description = "Zero-dependency CLI and Agent Skill for planning multi-model runs by picks, reset windows, and burn rate."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Kenny Snyder" }]
+keywords = ["agent-skills", "cli", "claude", "codex", "gemini", "grok", "multi-model"]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/k4snyder/run-planner"
+Repository = "https://github.com/k4snyder/run-planner"
+Issues = "https://github.com/k4snyder/run-planner/issues"
+
+[project.scripts]
+runplan = "runplan.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+runplan = ["assets/*"]
