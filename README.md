@@ -108,6 +108,10 @@ flowchart LR
     G --> O
 ```
 
+### Reading Codex limits
+
+A single Codex limit can cover a full week. The displayed label comes from the duration Codex reports. For example, a 10,080-minute window with 12% used shows 88% left for the week, even when it appears first. A 300-minute window covers five hours. Other durations keep their own labels. Use `runplan usage --fresh` to refresh cached readings after updating.
+
 ## Example
 
 ```text

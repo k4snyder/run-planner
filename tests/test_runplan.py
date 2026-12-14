@@ -46,6 +46,29 @@ def states(picks, budgets=None, installed=None, history=None, now_ts=NOW_TS, **k
     )
 
 
+class CodexWindows(unittest.TestCase):
+    def test_weekly_only_in_primary_slot(self):
+        raw = {"primary": {"windowDurationMins": 10080, "usedPercent": 12, "resetsAt": 100},
+               "secondary": None}
+        reading = probes.parse_codex_limits({"rateLimits": raw})
+        self.assertEqual(reading["windows"], {"weekly": 88.0})
+        self.assertEqual(reading["details"]["weekly"][0]["reset"], 100)
+
+    def test_reversed_duplicate_and_unknown_durations(self):
+        raw = {"primary": {"windowDurationMins": 10080, "usedPercent": 15},
+               "secondary": {"windowDurationMins": 300, "usedPercent": 45}}
+        self.assertEqual(probes.parse_codex_limits({"rateLimits": raw})["windows"], {"5h": 55, "weekly": 85})
+        raw["secondary"]["windowDurationMins"] = 10080
+        both = probes.parse_codex_limits({"rateLimits": raw})
+        self.assertEqual(both["windows"], {"weekly": 55})
+        self.assertEqual(len(both["details"]["weekly"]), 2)
+        for duration in (None, 1440):
+            limit = {"usedPercent": 5, "windowDurationMins": duration}
+            result = probes.parse_codex_limits({"rateLimits": {"primary": limit}})
+            self.assertEqual(list(result["windows"].values()), [95])
+            self.assertFalse({"5h", "weekly"}.intersection(result["windows"]))
+
+
 class Parsers(unittest.TestCase):
     def test_claude(self):
         r = probes.parse_claude_usage((FIX / "claude_usage.txt").read_text(encoding="utf-8"))

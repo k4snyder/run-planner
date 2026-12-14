@@ -138,15 +138,27 @@ def probe_agy():
     return parse_agy_usage(json.loads(out.stdout))
 
 
+def _codex_window(slot, minutes):
+    """Codex can return a weekly limit in either slot, even on its own."""
+    if minutes == 300:
+        return "5h"
+    if minutes == 10080:
+        return "weekly"
+    if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
+        return f"codex {slot} ({minutes} min)"
+    return f"codex {slot} (duration unknown)"
+
+
 def parse_codex_limits(result):
     rl = result["rateLimits"]
     windows, details = {}, {}
-    for key, label in (("primary", "5h"), ("secondary", "weekly")):
+    for key in ("primary", "secondary"):
         w = rl.get(key)
         if w:
             left = round(100.0 - float(w["usedPercent"]), 1)
-            windows[label] = left
-            details[label] = [{"label": label, "left": left, "reset": w.get("resetsAt")}]
+            label = _codex_window(key, w.get("windowDurationMins"))
+            windows[label] = min(left, windows.get(label, left))
+            details.setdefault(label, []).append({"label": label, "left": left, "reset": w.get("resetsAt")})
     cr = rl.get("credits") or {}
     credits = float(cr["balance"]) if cr.get("hasCredits") and cr.get("balance") is not None else 0.0
     unlimited = bool(cr.get("unlimited"))
