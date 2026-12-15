@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires python3 >= 3.9 and the runplan CLI (install via git clone https://github.com/k4snyder/run-planner.git ~/.local/share/run-planner && ~/.local/share/run-planner/bin/runplan install).
 metadata:
   author: k4snyder
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # run-planner
@@ -45,6 +45,7 @@ runplan plan "map the codebase" "design the database schema" \
 runplan usage                         # pools, 5h vs weekly resets, burn rate
 runplan route "audit the auth diff"   # single-step routing check
 runplan budget grok 60                # set manual percent left for a non-probed pool
+runplan goal                          # each pool's goal: save (default) or spend by a deadline
 runplan picks --show                  # inspect ~/.config/run-planner/picks.ini
 runplan doctor                        # check CLI, PATH, skills, picks, and probes
 ```
@@ -58,6 +59,9 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
 | "split this across models" / "plan a run" / brief feature request | `runplan plan "<step 1>" "<step 2>" ...` |
 | "what model would take this one task?" | `runplan route "<task>"` |
 | "set grok budget to 60%" | `runplan budget grok 60` |
+| "what are my usage goals?" | `runplan goal` |
+| "use it all before the reset" / "I want to hit 100% tonight" | `runplan goal <pool> spend --by <HH:MM or reset> --owner-said "<their words>"` |
+| "go back to saving" / "the sprint is over" | `runplan goal <pool> save` |
 | "prefer sol over astra" / "tune my picks" / "add ollama" | `runplan picks --show`, then propose edit to `picks.ini` |
 | tiny rename / one-file edit / quick lookup | skip `runplan`, do it inline |
 
@@ -74,7 +78,15 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    `usage unknown` and ask before spending it. If every ranked model for a step is below
    reserve (`no model available`), present the nearest reset time and ask whether to
    wait, override with another pool, or run inline.
-4. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
+4. **Know the goal before you judge the burn.** Save is the default: keep the reserve, and a
+   fast burn is worth flagging. Under a spend goal (the pool's line shows
+   `goal: 100% used by 22:00`) the owner wants the pool used up: a fast burn is the plan, so
+   report the gap instead. `~40% unused at the deadline` means propose more parallel work or
+   heavier models on that pool; `reaches it ~2h early` means it runs dry before the deadline.
+   When a window resets soon with a lot left and no goal is declared, ask which they want.
+   **Never declare a spend goal on your own judgment**: only when the user asks, passing their
+   words with `--owner-said`. It ends at its deadline; `runplan goal <pool> save` ends it sooner.
+5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
    customize it (`runplan picks`). Mention Grok's missing manual budget in one line only
    when relevant (`runplan budget grok <percent>`).
 
@@ -113,7 +125,8 @@ fit their work (always propose edits and get the user's approval before writing)
    `plan` with `role:`. Leave model selection to `runplan`.
 3. **Model.** Ranked models are tried best first. CLIs not on `PATH` are skipped. A model
    is picked when its pool has at least `reserve × weight` percent left (or, for Codex,
-   enough bought credits). Heavy models drop out first as pools run low.
+   enough bought credits). Heavy models drop out first as pools run low. Under a spend goal
+   the pool keeps `(100 − to) × weight` when that is lower, so it is used until the goal's target.
 4. **Unknown usage** (no probe, no budget) is allowed but flagged.
 
 ## 6. Running the plan (only after the user approves)

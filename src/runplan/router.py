@@ -41,26 +41,35 @@ def strip_role(task, picks):
 
 
 def has_room(model, pool, state, installed_fn=None):
-    """-> (ok, reason). Uninstalled CLIs are skipped; unknown usage is allowed but flagged."""
+    """-> (ok, reason). Uninstalled CLIs are skipped; unknown usage is allowed but flagged.
+
+    A pool on save needs reserve x weight percent left. A spend goal lowers what is kept to 100 - to
+    (never above the reserve) and then needs anything above zero. Bought credits keep their own floor.
+    """
     binary = cli_binary(model.get("cmd"))
     if installed_fn and binary and not installed_fn(binary):
         return False, f"CLI '{binary}' not installed"
     if not state.get("installed", True):
         return False, f"CLI '{binary or pool.get('probe')}' not installed"
-    need = pool["reserve"] * model["weight"]
+    goal = state.get("goal") or {}
+    spend = goal.get("mode") == "spend"  # the owner wants this pool used: keep 100 - to, not the reserve
+    keep = min(pool["reserve"], 100.0 - goal["to"]) if spend else pool["reserve"]
+    need = keep * model["weight"]
     left = state["left"]
     if left is None:
         return True, "usage unknown"
-    if left >= need:
-        return True, f"{left:.0f}% left"
+    if left >= need and (left > 0 or not spend):
+        by = f" by {goal['by_text']}" if goal.get("by_text") else ""
+        return True, f"{left:.0f}% left" + (f", spend goal{by}" if spend else "")
+    need_txt = f"{need:.0f}%" if need > 0 else "more than 0%"
     credits = state.get("credits")
     if credits == "unlimited":
         return True, f"plan {left:.0f}% left, unlimited credits"
     if isinstance(credits, (int, float)) and credits > 0 and "min_credits" in pool and credits >= pool["min_credits"] * model["weight"]:
         return True, f"plan {left:.0f}% left, on credits ({credits:,.0f})"
     if isinstance(credits, (int, float)) and "min_credits" in pool:
-        return False, f"{left:.0f}% left and {credits:,.0f} credits, needs {need:.0f}% or {pool['min_credits'] * model['weight']:,.0f} credits"
-    return False, f"{left:.0f}% left, needs {need:.0f}%"
+        return False, f"{left:.0f}% left and {credits:,.0f} credits, needs {need_txt} or {pool['min_credits'] * model['weight']:,.0f} credits"
+    return False, f"{left:.0f}% left, needs {need_txt}"
 
 
 def route(role, picks, states, installed_fn=None):

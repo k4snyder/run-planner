@@ -2,14 +2,17 @@
 import argparse
 import datetime as dt
 import json
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
+from .goals import clear_goals, load_goals, local_when, parse_by, set_spend
 from .install import doctor as run_doctor, install as run_install, uninstall as run_uninstall, update as run_update
 from .picks import ensure_picks, load_picks
-from .probes import pool_states, set_budget
+from .probes import binding_reset, fmt_duration, pool_states, set_budget
 from .router import classify, command_for, route, strip_role
 
 DOC = """runplan: resource-grounded CLI & Agent Skill for planning multi-model runs.
@@ -18,6 +21,8 @@ DOC = """runplan: resource-grounded CLI & Agent Skill for planning multi-model r
   runplan plan "step 1" "step 2"     run plan with routed commands (or --file steps.txt)
   runplan route "audit the diff"     which model would run one task
   runplan budget grok 60             set a manual budget (percent left)
+  runplan goal                       each pool's goal: save (default) or spend by a deadline
+  runplan goal claude spend --by 22:00   the owner's sprint: use the pool up by then
   runplan picks                      print your picks.ini path (--show to view)
   runplan install                    install CLI + wire skills into claude/agy/codex/grok
   runplan doctor                     check CLI, PATH, skills, and live probes
@@ -50,10 +55,136 @@ def usage_lines(picks, states):
             cr = f", {st['credits']:,.0f} credits"
         else:
             cr = ""
+        g = st.get("goal")
+        goal = ""
+        if g:
+            goal = f" · goal: {g['to']:g}% used by {g['by_text']}" + (" (reached)" if g["status"] == "reached" else "")
         pace = f" · {st['pace']}" if st.get("pace") else ""
         warn = f"  ! {st['warn']}" if st["warn"] else ""
-        lines.append(f"- {name} ({users}){tag}: {summary}{cr} [{st['source']}]{pace}{warn}")
+        lines.append(f"- {name} ({users}){tag}: {summary}{cr} [{st['source']}]{goal}{pace}{warn}")
     return lines
+
+
+def goal_lines(picks, active, now, only=None):
+    """One line per pool: its spend goal, or save with the reserve it keeps."""
+    out = []
+    for name, p in picks["pools"].items():
+        if only and name not in only:
+            continue
+        g = active.get(name)
+        if g:
+            said = f' · owner said: "{g["owner_said"]}"' if g.get("owner_said") else ""
+            out.append(f"- {name}: spend to {g['to']:g}% used by {local_when(g['by_ts'], now)} "
+                       f"(in {fmt_duration(g['by_ts'] - now)}){said}")
+        elif p.get("probe") == "unlimited":
+            out.append(f"- {name}: unlimited, no goal needed")
+        else:
+            out.append(f"- {name}: save (keep {p['reserve']:g}% in reserve)")
+    return out
+
+
+def _stdin_is_tty():
+    """True only for an interactive terminal (the Windows CRT reports NUL as a tty)."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            mode = ctypes.c_uint()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()),
+                                                              ctypes.byref(mode)))
+        except (OSError, ValueError, AttributeError):
+            return False
+    return True
+
+
+def owner_agrees(owner_said, action, isatty=None, ask=None):
+    """A spend goal is the owner's call: they confirm it at a terminal, anything else must quote them."""
+    if (owner_said or "").strip():
+        return True
+    if not (_stdin_is_tty() if isatty is None else isatty):
+        raise SystemExit('goal: a spend goal is the owner\'s call. With no terminal, pass '
+                         '--owner-said "<the owner\'s words asking for it>"; never declare one on your own judgment.')
+    try:
+        reply = (ask or input)(f"{action}? [y/N] ")
+    except EOFError:
+        return False
+    return reply.strip().lower() in ("y", "yes")
+
+
+def _goal_pools(spec, picks):
+    if spec.strip().lower() == "all":
+        return [n for n, p in picks["pools"].items() if p.get("probe") != "unlimited"]
+    names = [x.strip() for x in spec.split(",") if x.strip()]
+    for n in names:
+        if n not in picks["pools"]:
+            raise SystemExit(f"goal: no [pool.{n}] in {picks['path']}")
+    return names
+
+
+def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=None):
+    now = time.time() if now is None else now
+    states_fn = states_fn or pool_states
+    if not a.pool or not a.mode:
+        only = _goal_pools(a.pool, picks) if a.pool else None
+        active = load_goals(now)
+        if a.json:
+            print(json.dumps({n: active.get(n) or {"mode": "save", "reserve": p["reserve"]}
+                              for n, p in picks["pools"].items() if not only or n in only}, indent=2))
+        else:
+            print("\n".join(goal_lines(picks, active, now, only)))
+        return 0
+    names = _goal_pools(a.pool, picks)
+    if not names:
+        raise SystemExit("goal: no pool to set a goal on")
+    if a.mode == "save":
+        had = clear_goals(names)
+        for n in names:
+            print(f"{n}: save (keep {picks['pools'][n]['reserve']:g}% in reserve)" + ("" if n in had else ", as before"))
+        return 0
+    if not 0 < a.to <= 100:
+        raise SystemExit(f"goal: --to must be above 0 and at most 100 (percent used), got {a.to:g}")
+    by = (a.by or "reset").strip()
+    every = a.pool.strip().lower() == "all"
+    states = states_fn(picks, fresh=a.fresh)  # zero-token readings: a goal is about the window now open
+    deadlines, notes = {}, {}
+    for n in names:
+        if picks["pools"][n].get("probe") == "unlimited":
+            raise SystemExit(f"goal: {n} is unlimited; it needs no goal")
+        reset = binding_reset(states.get(n) or {})
+        reset = reset if reset and reset > now else None
+        if every and by.lower() == "reset" and reset is None:
+            print(f"goal: skipped {n} (no reset time is known; name it with --by HH:MM or +6h)")
+            continue
+        try:
+            ts = parse_by(by, now, reset)
+        except ValueError as e:
+            raise SystemExit(f"goal: {n}: {e}")
+        if ts <= now:
+            raise SystemExit(f"goal: {n}: the deadline {local_when(ts, now)} is not in the future")
+        if reset and ts > reset + 60:
+            notes[n] = f"its window resets {local_when(reset, now)}, before that deadline, so the goal ends at the reset"
+            ts = reset
+        elif reset and ts < reset - 60:
+            notes[n] = f"its window does not reset until {local_when(reset, now)}"
+        deadlines[n] = ts
+    if not deadlines:
+        raise SystemExit("goal: no pool to set a goal on")
+    what = ", ".join(f"{n} to {a.to:g}% used by {local_when(ts, now)}" + (f" [{notes[n]}]" if n in notes else "")
+                     for n, ts in deadlines.items())
+    if not owner_agrees(a.owner_said, f"Declare a spend goal ({what})", isatty=isatty, ask=ask):
+        print("goal: not changed")
+        return 1
+    try:
+        set_spend(deadlines, to=a.to, owner_said=a.owner_said, now=now)
+    except ValueError as e:
+        raise SystemExit(f"goal: {e}")
+    for n, ts in deadlines.items():
+        print(f"{n}: spend to {a.to:g}% used by {local_when(ts, now)} (in {fmt_duration(ts - now)})"
+              + (f"; {notes[n]}" if n in notes else ""))
+    print("The goal ends at its deadline. `runplan goal <pool> save` ends it sooner; `runplan usage` shows the pace against it.")
+    return 0
 
 
 def plan_markdown(steps, picks, states, installed_fn=None):
@@ -148,6 +279,13 @@ def main(argv=None):
     b = sub.add_parser("budget", parents=[common], help="set a manual budget: percent left for a pool")
     b.add_argument("pool")
     b.add_argument("left", type=float)
+    g = sub.add_parser("goal", parents=[common],
+                       help="show or declare a pool's goal: save (default) or spend by a deadline")
+    g.add_argument("pool", nargs="?", help="a pool, a comma list, or all (omit to list every pool's goal)")
+    g.add_argument("mode", nargs="?", choices=("spend", "save"), help="spend: use it up by --by; save: back to the reserve")
+    g.add_argument("--by", help="spend deadline: HH:MM, +6h, +1h30m, an ISO time, or reset (default: the pool's reset)")
+    g.add_argument("--to", type=float, default=100.0, help="percent used to reach (default 100)")
+    g.add_argument("--owner-said", default="", help="the owner's words asking for the spend goal (required without a terminal)")
     pk = sub.add_parser("picks", parents=[common], help="show the path to picks.ini (creating it if missing)")
     pk.add_argument("--show", action="store_true", help="print the contents of picks.ini")
 
@@ -255,6 +393,8 @@ def main(argv=None):
         set_budget(a.pool, a.left)
         print(f"{a.pool}: {a.left:.0f}% left, set today")
         return 0
+    if a.cmd == "goal":
+        return run_goal(a, picks)
 
     installed_fn = lambda b: shutil.which(b) is not None
     states = pool_states(picks, fresh=a.fresh, installed_fn=installed_fn)
