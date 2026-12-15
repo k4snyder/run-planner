@@ -99,16 +99,21 @@ def _stdin_is_tty():
     return True
 
 
+def owner_can_answer(owner_said, isatty=None):
+    """Refuse at once when the owner is neither quoted nor at a terminal to confirm."""
+    if not (owner_said or "").strip() and not (_stdin_is_tty() if isatty is None else isatty):
+        raise SystemExit('goal: a spend goal is the owner\'s call. With no terminal, pass '
+                         '--owner-said "<the owner\'s words asking for it>"; never declare one on your own judgment.')
+
+
 def owner_agrees(owner_said, action, isatty=None, ask=None):
     """A spend goal is the owner's call: they confirm it at a terminal, anything else must quote them."""
     if (owner_said or "").strip():
         return True
-    if not (_stdin_is_tty() if isatty is None else isatty):
-        raise SystemExit('goal: a spend goal is the owner\'s call. With no terminal, pass '
-                         '--owner-said "<the owner\'s words asking for it>"; never declare one on your own judgment.')
+    owner_can_answer(owner_said, isatty)
     try:
         reply = (ask or input)(f"{action}? [y/N] ")
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):  # no answer, or Ctrl-C, is a no
         return False
     return reply.strip().lower() in ("y", "yes")
 
@@ -147,6 +152,7 @@ def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=None):
         raise SystemExit(f"goal: --to must be above 0 and at most 100 (percent used), got {a.to:g}")
     by = (a.by or "reset").strip()
     every = a.pool.strip().lower() == "all"
+    owner_can_answer(a.owner_said, isatty)  # a call that will be refused never waits on the probes
     states = states_fn(picks, fresh=a.fresh)  # zero-token readings: a goal is about the window now open
     deadlines, notes = {}, {}
     for n in names:
@@ -283,7 +289,7 @@ def main(argv=None):
                        help="show or declare a pool's goal: save (default) or spend by a deadline")
     g.add_argument("pool", nargs="?", help="a pool, a comma list, or all (omit to list every pool's goal)")
     g.add_argument("mode", nargs="?", choices=("spend", "save"), help="spend: use it up by --by; save: back to the reserve")
-    g.add_argument("--by", help="spend deadline: HH:MM, +6h, +1h30m, an ISO time, or reset (default: the pool's reset)")
+    g.add_argument("--by", help="spend deadline: HH:MM, +6h, +1h30m, +90min, +2 days, an ISO time, or reset (default: the pool's reset)")
     g.add_argument("--to", type=float, default=100.0, help="percent used to reach (default 100)")
     g.add_argument("--owner-said", default="", help="the owner's words asking for the spend goal (required without a terminal)")
     pk = sub.add_parser("picks", parents=[common], help="show the path to picks.ini (creating it if missing)")
