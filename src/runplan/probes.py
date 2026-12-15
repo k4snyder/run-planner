@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from . import cache_path, config_dir
+from . import goals as goals_mod
 from .picks import cli_binary
 
 CACHE_TTL = 300           # seconds
@@ -347,6 +348,51 @@ def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
     return f"burn ~{shown} -> hits {label} in ~{eta}"
 
 
+def burn_over(history, pool_name, cur, now, window_s):
+    """(points per hour, seconds measured) for a pool's percent over about the last window_s.
+
+    Unlike the pace line this may be zero: a stall is what a spend goal has to see. Measured from
+    the highest snapshot inside the window, or from the newest older one when the window holds
+    none. None without a snapshot at least MIN_PACE_SPAN_S old.
+    """
+    if not isinstance(cur, (int, float)):
+        return None
+    pts = []
+    for r in history:
+        ts = r.get("ts", 0)
+        val = (r.get("pools") or {}).get(pool_name, {}).get("left")
+        if now - HISTORY_WINDOW_S <= ts < now and isinstance(val, (int, float)):
+            pts.append((ts, float(val)))
+    seg = [p for p in _since_reset(pts, cur) if now - p[0] >= MIN_PACE_SPAN_S]
+    inside = [p for p in seg if p[0] >= now - window_s]
+    got = _rate(inside or seg[:1], cur, now, MIN_PACE_SPAN_S, float("-inf"))
+    return (max(got[0], 0.0), got[1]) if got else None
+
+
+def goal_pace(goal):
+    """The pace sentence for a pool with a spend goal: the burn against the rate the goal needs."""
+    if goal.get("needed_hr") is None:
+        return ""
+    need = f"needs ~{_fmt_rate(goal['needed_hr'], '%/hr')}"
+    if goal.get("rate_hr") is None:
+        return f"{need} (no burn measured yet)"
+    span = fmt_duration(goal["rate_span_s"])
+    burn = f"burn ~{_fmt_rate(goal['rate_hr'], '%/hr')} over {span}" if goal["rate_hr"] >= 0.05 else f"no burn over {span}"
+    if goal["status"] == "early":
+        tail = f"reaches it ~{fmt_duration(goal['early_s'])} early"
+    elif goal["status"] == "behind":
+        tail = f"~{goal['unused']:.0f}% unused at the deadline"
+    else:
+        tail = "on pace"
+    return f"{burn}, {need} -> {tail}"
+
+
+def binding_reset(state):
+    """The reset (epoch seconds) of the window that sets the pool's percent left, or None when unknown."""
+    wins = state.get("windows") or []
+    return min(wins, key=lambda w: w["left"]).get("reset_ts") if wins else None
+
+
 def _run_one(fn):
     try:
         return fn()
@@ -442,8 +488,12 @@ def _parse_budget_left(b):
 # ---------------------------------------------------------------- pool state
 
 def pool_states(picks, fresh=False, probes=None, budgets=None, today=None, installed_fn=None,
-                history=None, now_ts=None):
-    """-> {pool: {"left", "credits", "source", "warn", "installed", "windows", "pace"}}"""
+                history=None, now_ts=None, goals=None):
+    """-> {pool: {"left", "credits", "source", "warn", "installed", "windows", "pace", "goal"}}
+
+    "goal" is None on save (the default). Under an active spend goal it holds the goal and where it
+    stands (see goals.judge), and "pace" compares the burn with the rate the goal needs.
+    """
     today = today or dt.date.today()
     now = time.time() if now_ts is None else now_ts
     installed_fn = installed_fn or (lambda b: shutil.which(b) is not None)
@@ -454,7 +504,7 @@ def pool_states(picks, fresh=False, probes=None, budgets=None, today=None, insta
     for name, p in picks["pools"].items():
         kind = p.get("probe", "manual")
         st = {"left": None, "credits": None, "source": kind, "type": p.get("type", ""),
-              "warn": "", "installed": True, "windows": [], "pace": ""}
+              "warn": "", "installed": True, "windows": [], "pace": "", "goal": None}
         if kind == "unlimited":
             bins = {cli_binary(m.get("cmd")) for m in picks["models"].values() if m.get("pool") == name}
             if bins and not any(installed_fn(b) for b in bins if b):
@@ -504,16 +554,26 @@ def pool_states(picks, fresh=False, probes=None, budgets=None, today=None, insta
                     for item in dets.get(w, []):
                         lbl = f"{w} {item['label']}" if len(wanted) > 1 and item["label"] != w else item["label"]
                         st["windows"].append({"label": lbl, "left": item["left"],
-                                              "reset": fmt_reset(item.get("reset"), now)})
+                                              "reset": fmt_reset(item.get("reset"), now),
+                                              "reset_ts": goals_mod.parse_reset(item.get("reset"), now)})
                 if missing:
                     st["warn"] = "no reading for " + ", ".join(missing)
                 if r.get("note"):
                     st["warn"] = (st["warn"] + "; " if st["warn"] else "") + r["note"]
         states[name] = st
     hist = load_history() if history is None else history
+    active = goals_mod.load_goals(now) if goals is None else goals
     for name, st in states.items():
-        if st["installed"]:
-            st["pace"] = compute_pace(hist, name, st, picks["pools"][name], now)
+        if not st["installed"]:
+            continue
+        st["pace"] = compute_pace(hist, name, st, picks["pools"][name], now)
+        g = active.get(name)
+        if g and g.get("mode") == "spend" and g["by_ts"] > now:
+            burn = burn_over(hist, name, st["left"], now, goals_mod.judge_window(g, st["left"], now))
+            st["goal"] = {**g, "by_text": goals_mod.local_when(g["by_ts"], now),
+                          **goals_mod.judge(g, st["left"], burn, now)}
+            if st["goal"]["status"] != "reached":  # once reached, the reserve or credit pace is what matters
+                st["pace"] = goal_pace(st["goal"])
     if history is None and probes is None:
         record_history(states, now)
     return states

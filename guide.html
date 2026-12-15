@@ -323,7 +323,7 @@
   <header class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="eyebrow">Setup &amp; Quick-Start Guide · v0.2.0</p>
+        <p class="eyebrow">Setup &amp; Quick-Start Guide · v0.3.0</p>
         <h1>run-planner</h1>
         <p class="lead">Usage-aware model routing across your AI CLIs — stay in your preferred tool while your agent checks live limits, paces itself, and proposes where each step should run.</p>
         <div class="pills">
@@ -448,6 +448,7 @@ installed — if it's useful, install it and show me a live
           <tr><td><code>runplan plan "step 1" "step 2"</code></td><td>Routes steps and prints a Markdown (or <code>--json</code>) plan with exact read-only commands</td></tr>
           <tr><td><code>runplan route "audit the diff"</code></td><td>Check which model a single step routes to and why</td></tr>
           <tr><td><code>runplan budget grok 60</code></td><td>Set manual percent left (0–100) for a pool without a headless usage probe</td></tr>
+          <tr><td><code>runplan goal claude spend --by 22:00</code></td><td>The owner's sprint: use the pool up by a deadline; <code>runplan goal</code> lists goals, <code>save</code> returns to the reserve</td></tr>
           <tr><td><code>runplan picks --show</code></td><td>Print the path to <code>picks.ini</code> and view its contents</td></tr>
           <tr><td><code>runplan doctor</code></td><td>Verify CLI binary, <code>PATH</code>, installed skills, <code>picks.ini</code>, and live probes</td></tr>
           <tr><td><code>runplan update</code></td><td>Fast-forward a git install and refresh all managed skill copies</td></tr>
