@@ -76,7 +76,7 @@ Need project-local skills instead of user-level? Run `runplan install --project`
 
 - **Plain INI preferences** (`~/.config/run-planner/picks.ini`) — ranked models per role, resource types (`subscription`, `api`, `credits`, `local`), weights, reserves, and any extra headless CLI (`ollama`, `aider`, `opencode`, etc.).
 - **Parallel zero-cost live probes** — reads 5-hour vs weekly windows, reset times, and credit balances across installed CLIs without spending tokens (skips anything not on `PATH`).
-- **Passive burn-rate pacing** — logs lightweight local snapshots (no daemon, no DB) to estimate `%/hr` or `credits/hr` and time-to-reserve.
+- **Passive burn-rate pacing** — logs lightweight local snapshots (no daemon, no DB) to estimate `%/hr` or `credits/hr` and time-to-reserve. When the last hour burned at least twice as fast as the long-run rate, both are shown (`burn ~14.4 %/hr in the last 50m (~2.4 %/hr over 5h)`) and the ETA uses the recent one.
 - **Deterministic CLI + conversational skill** — `runplan` checks headroom and routes each step; your main agent proposes the split, flags when another model isn't needed, and waits for your go (directly or via pane runners like `tmux` or `herdr`).
 
 ```mermaid
