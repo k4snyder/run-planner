@@ -305,6 +305,72 @@ class PaceAndWindows(unittest.TestCase):
         st = states(self.picks, claude="Current week (all models): 6% used", history=hist, now_ts=NOW_TS)
         self.assertIn("6.0 %/hr", st["claude"]["pace"])
 
+    def test_recent_burst_is_shown_beside_the_long_run_rate(self):
+        # Idle for hours, then 12 points in 50 minutes: the last hour is the rate to plan against.
+        hist = [
+            {"ts": NOW_TS - 18000, "pools": {"claude": {"left": 91.0, "credits": None}}},
+            {"ts": NOW_TS - 3000, "pools": {"claude": {"left": 91.0, "credits": None}}},
+        ]
+        st = states(self.picks, history=hist, now_ts=NOW_TS)
+        self.assertEqual(
+            st["claude"]["pace"],
+            "burn ~14.4 %/hr in the last 50m (~2.4 %/hr over 5h) -> hits 15% reserve in ~4h 27m",
+        )
+
+    def test_recent_burst_on_credits(self):
+        hist = [
+            {"ts": NOW_TS - 18000, "pools": {"codex": {"left": 0.0, "credits": 12900.0}}},
+            {"ts": NOW_TS - 2400, "pools": {"codex": {"left": 0.0, "credits": 12900.0}}},
+        ]
+        st = states(self.picks, history=hist, now_ts=NOW_TS)
+        self.assertEqual(
+            st["codex"]["pace"],
+            "burn ~600 credits/hr in the last 40m (~80.0 credits/hr over 5h) -> hits 1,000 floor in ~19h",
+        )
+
+    def test_steady_burn_and_small_recent_drops_keep_one_rate(self):
+        steady = [
+            {"ts": NOW_TS - 10800, "pools": {"claude": {"left": 85.0, "credits": None}}},
+            {"ts": NOW_TS - 7200, "pools": {"claude": {"left": 83.0, "credits": None}}},
+            {"ts": NOW_TS - 3000, "pools": {"claude": {"left": 81.0, "credits": None}}},
+            {"ts": NOW_TS - 1500, "pools": {"claude": {"left": 80.0, "credits": None}}},
+        ]
+        pace = states(self.picks, history=steady, now_ts=NOW_TS)["claude"]["pace"]
+        self.assertEqual(pace, "burn ~2.0 %/hr -> hits 15% reserve in ~32h")
+        # Two points lost in half an hour after a flat stretch is too little to call a rate.
+        small = [
+            {"ts": NOW_TS - 18000, "pools": {"claude": {"left": 81.0, "credits": None}}},
+            {"ts": NOW_TS - 1800, "pools": {"claude": {"left": 81.0, "credits": None}}},
+        ]
+        pace = states(self.picks, history=small, now_ts=NOW_TS)["claude"]["pace"]
+        self.assertIn("0.4 %/hr", pace)
+        self.assertNotIn("in the last", pace)
+
+    def test_small_upward_wobble_is_not_a_reset(self):
+        pool = {"reserve": 15.0}
+        # The newest snapshot reads 0.1 below the live figure: rounding, not a new window.
+        hist = [
+            {"ts": NOW_TS - 10800, "pools": {"gemini": {"left": 50.0, "credits": None}}},
+            {"ts": NOW_TS - 1800, "pools": {"gemini": {"left": 44.3, "credits": None}}},
+        ]
+        pace = probes.compute_pace(hist, "gemini", {"left": 44.4, "credits": None}, pool, NOW_TS)
+        self.assertEqual(pace, "burn ~1.9 %/hr -> hits 15% reserve in ~16h")
+        # A wobble in the middle of the stretch does not cut it short either.
+        hist = [
+            {"ts": NOW_TS - 10800, "pools": {"gemini": {"left": 49.6, "credits": None}}},
+            {"ts": NOW_TS - 9000, "pools": {"gemini": {"left": 50.0, "credits": None}}},
+            {"ts": NOW_TS - 5400, "pools": {"gemini": {"left": 47.0, "credits": None}}},
+        ]
+        pace = probes.compute_pace(hist, "gemini", {"left": 44.2, "credits": None}, pool, NOW_TS)
+        self.assertIn("1.8 %/hr", pace)
+        # More than a point upward is a reset: only the stretch after it counts.
+        hist = [
+            {"ts": NOW_TS - 10800, "pools": {"gemini": {"left": 20.0, "credits": None}}},
+            {"ts": NOW_TS - 7200, "pools": {"gemini": {"left": 22.0, "credits": None}}},
+        ]
+        pace = probes.compute_pace(hist, "gemini", {"left": 18.0, "credits": None}, pool, NOW_TS)
+        self.assertIn("2.0 %/hr", pace)
+
     def test_usage_lines_show_both_windows_and_resets(self):
         st = states(self.picks, now_ts=NOW_TS)
         text = "\n".join(cli.usage_lines(self.picks, st))

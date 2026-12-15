@@ -22,6 +22,10 @@ STALE_BUDGET_DAYS = 7
 HISTORY_LIMIT = 60        # rolling probe snapshots for burn-rate estimates
 HISTORY_WINDOW_S = 21600  # 6 hours lookback
 MIN_PACE_SPAN_S = 300     # require >= 5 min between snapshots before projecting rate
+RECENT_WINDOW_S = 3600    # a burst is judged over the last hour
+RECENT_MIN_DROP = 3.0     # points (or credits) the last hour must lose before its rate is trusted
+BURST_FACTOR = 2.0        # show the recent rate once it is this many times the long-run rate
+RESET_JITTER = 1.0        # a reading may come back this much higher without counting as a reset
 
 
 def _atomic_write(path, text):
@@ -266,8 +270,36 @@ def record_history(states, now_ts=None, path=None):
     return rows
 
 
+def _since_reset(pts, cur):
+    """Snapshots since the last reset, newest first. A small upward wobble is not a reset."""
+    seg, high = [], cur
+    for ts, val in reversed(pts):
+        if val + RESET_JITTER < high:  # the window reset after this snapshot
+            break
+        seg.append((ts, val))
+        high = max(high, val)
+    return seg
+
+
+def _rate(point, cur, now, min_drop):
+    """(burn per hour, seconds covered) from one snapshot to now; None when too short or too small to trust."""
+    dt_s = now - point[0]
+    drop = point[1] - cur
+    if dt_s < MIN_PACE_SPAN_S or drop < min_drop:
+        return None
+    return drop / (dt_s / 3600.0), dt_s
+
+
+def _fmt_rate(rate_hr, unit):
+    return f"{rate_hr:.1f} {unit}" if rate_hr < 100 else f"{rate_hr:,.0f} {unit}"
+
+
 def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
-    """Estimate burn rate and ETA to reserve/floor from passive probe snapshots."""
+    """Estimate burn rate and ETA to reserve/floor from passive probe snapshots.
+
+    The long-run rate runs from the oldest snapshot since the last reset. When the last hour burned
+    at least BURST_FACTOR times faster, both rates are shown and the ETA uses the recent one.
+    """
     now = time.time() if now_ts is None else now_ts
     cutoff = now - HISTORY_WINDOW_S
     cr = state.get("credits")
@@ -283,31 +315,26 @@ def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
         val = (r.get("pools") or {}).get(pool_name, {}).get(key)
         if ts >= cutoff and ts < now and isinstance(val, (int, float)):
             pts.append((ts, float(val)))
-    if not pts:
+    seg = _since_reset(pts, cur)
+    long_run = _rate(seg[-1], cur, now, 0.5) if seg else None
+    if not long_run:
         return ""
-    prev = cur
-    anchor = None
-    for ts, val in reversed(pts):
-        if val + 1e-6 < prev:  # window reset upward
-            break
-        anchor = (ts, val)
-        prev = val
-    if not anchor:
-        return ""
-    dt_s = now - anchor[0]
-    drop = anchor[1] - cur
-    if dt_s < MIN_PACE_SPAN_S or drop < 0.5:
-        return ""
-    rate_hr = drop / (dt_s / 3600.0)
+    rate_hr, span_s = long_run
     floor = pool_cfg["min_credits"] if use_credits else pool_cfg["reserve"]
     unit = "credits/hr" if use_credits else "%/hr"
-    rate_str = f"{rate_hr:.1f} {unit}" if rate_hr < 100 else f"{rate_hr:,.0f} {unit}"
+    shown = _fmt_rate(rate_hr, unit)
+    last_hour = [p for p in seg if p[0] >= now - RECENT_WINDOW_S]
+    recent = _rate(last_hour[-1], cur, now, RECENT_MIN_DROP) if last_hour else None
+    if recent and recent[0] >= BURST_FACTOR * rate_hr:
+        shown = (f"{_fmt_rate(recent[0], unit)} in the last {fmt_duration(recent[1])} "
+                 f"(~{shown} over {fmt_duration(span_s)})")
+        rate_hr = recent[0]
     rem = cur - floor
     if rem <= 0:
-        return f"burn ~{rate_str} (at floor)"
+        return f"burn ~{shown} (at floor)"
     eta = fmt_duration((rem / rate_hr) * 3600.0)
     label = f"{floor:,.0f} floor" if use_credits else f"{floor:.0f}% reserve"
-    return f"burn ~{rate_str} -> hits {label} in ~{eta}"
+    return f"burn ~{shown} -> hits {label} in ~{eta}"
 
 
 def _run_one(fn):

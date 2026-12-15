@@ -68,7 +68,8 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    exact commands. Never run a model command from the plan until the user approves.
 2. **Read windows, not a single percent.** Distinguish a tight 5-hour window resetting
    soon from a tight 7-day weekly limit resetting in days, and call out active burn rates
-   or credit spend (e.g. Codex running on bought credits).
+   or credit spend (e.g. Codex running on bought credits). When the pace line shows two
+   rates (`in the last 50m` beside the long-run rate), plan against the recent one.
 3. **When probes fail or every pool is tight:** If a probe fails, flag that pool as
    `usage unknown` and ask before spending it. If every ranked model for a step is below
    reserve (`no model available`), present the nearest reset time and ask whether to
