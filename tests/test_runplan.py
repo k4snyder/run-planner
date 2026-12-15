@@ -362,14 +362,49 @@ class PaceAndWindows(unittest.TestCase):
             {"ts": NOW_TS - 5400, "pools": {"gemini": {"left": 47.0, "credits": None}}},
         ]
         pace = probes.compute_pace(hist, "gemini", {"left": 44.2, "credits": None}, pool, NOW_TS)
-        self.assertIn("1.8 %/hr", pace)
+        self.assertIn("2.3 %/hr", pace)  # measured from the 50.0 high, 2.5 hours back
+
+    def _pace(self, points, cur, pool=None, key="left"):
+        """Pace for one synthetic pool; points are (seconds ago, value) oldest first."""
+        other = {"left": 0.0} if key == "credits" else {"credits": None}
+        hist = [{"ts": NOW_TS - ago, "pools": {"p": {**other, key: val}}} for ago, val in points]
+        return probes.compute_pace(hist, "p", {**other, key: cur}, pool or {"reserve": 15.0}, NOW_TS)
+
+    def test_rate_starts_at_the_high_water_mark_not_the_oldest_snapshot(self):
+        # An old snapshot on the low side of a wobble must not shrink the rate or erase the line.
+        self.assertEqual(self._pace([(10800, 49.8), (3600, 50.6)], 50.0),
+                         "burn ~0.6 %/hr -> hits 15% reserve in ~2d 10h")
+        self.assertIn("burn ~1.0 %/hr ->", self._pace([(10800, 49), (3600, 50)], 49))
+        self.assertIn("burn ~1.0 %/hr ->", self._pace([(21000, 49), (18000, 50), (3000, 46)], 45))
+        # ... nor turn steady burn into a burst.
+        self.assertEqual(self._pace([(7200, 50), (3600, 51)], 48),
+                         "burn ~3.0 %/hr -> hits 15% reserve in ~11h")
+        # A flat stretch before the burn still counts: the oldest of equal highs is the start.
+        self.assertIn("burn ~2.0 %/hr ->", self._pace([(10800, 50), (7200, 50), (3600, 46)], 44))
+        # A high snapshot too fresh to measure from does not hide the older one.
+        self.assertIn("burn ~2.0 %/hr ->", self._pace([(10800, 50), (240, 50.3)], 44))
+
+    def test_reset_boundary_is_one_point(self):
+        self.assertIn("3.8 %/hr", self._pace([(14400, 60), (10800, 49.0), (7200, 50.0)], 45))
+        self.assertIn("2.5 %/hr", self._pace([(14400, 60), (10800, 48.9), (7200, 50.0)], 45))
         # More than a point upward is a reset: only the stretch after it counts.
-        hist = [
-            {"ts": NOW_TS - 10800, "pools": {"gemini": {"left": 20.0, "credits": None}}},
-            {"ts": NOW_TS - 7200, "pools": {"gemini": {"left": 22.0, "credits": None}}},
-        ]
-        pace = probes.compute_pace(hist, "gemini", {"left": 18.0, "credits": None}, pool, NOW_TS)
-        self.assertIn("2.0 %/hr", pace)
+        self.assertIn("2.0 %/hr", self._pace([(10800, 20.0), (7200, 22.0)], 18.0))
+        self.assertEqual(self._pace([(7200, 40.0), (3600, 41.5)], 43.0), "")
+
+    def test_burst_needs_fifteen_minutes_three_points_and_twice_the_rate(self):
+        # Three points in five minutes is one request, not a rate.
+        self.assertNotIn("in the last", self._pace([(18000, 80), (310, 80)], 77))
+        self.assertIn("in the last 17m", self._pace([(18000, 80), (1000, 80)], 77))
+        # Exactly twice the long-run rate is shown; just under is not.
+        self.assertEqual(self._pace([(18000, 85), (3600, 76)], 70),
+                         "burn ~6.0 %/hr in the last 1h (~3.0 %/hr over 5h) -> hits 15% reserve in ~9h 10m")
+        self.assertNotIn("in the last", self._pace([(18000, 85), (3600, 75.9)], 70))
+        # On credits the drop is measured against the floor: one 20-credit request is not a burst.
+        credits = {"reserve": 15.0, "min_credits": 1000.0}
+        flat = self._pace([(18000, 5000.0), (1200, 5000.0)], 4980.0, pool=credits, key="credits")
+        self.assertTrue(flat.startswith("burn ~4.0 credits/hr -> hits 1,000 floor"), flat)
+        busy = self._pace([(18000, 5000.0), (1200, 5000.0)], 4900.0, pool=credits, key="credits")
+        self.assertIn("burn ~300 credits/hr in the last 20m (~20.0 credits/hr over 5h)", busy)
 
     def test_usage_lines_show_both_windows_and_resets(self):
         st = states(self.picks, now_ts=NOW_TS)

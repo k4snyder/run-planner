@@ -23,7 +23,8 @@ HISTORY_LIMIT = 60        # rolling probe snapshots for burn-rate estimates
 HISTORY_WINDOW_S = 21600  # 6 hours lookback
 MIN_PACE_SPAN_S = 300     # require >= 5 min between snapshots before projecting rate
 RECENT_WINDOW_S = 3600    # a burst is judged over the last hour
-RECENT_MIN_DROP = 3.0     # points (or credits) the last hour must lose before its rate is trusted
+RECENT_MIN_SPAN_S = 900   # ... from a snapshot at least 15 min old, so one request is not a rate
+RECENT_MIN_DROP = 3.0     # points the last hour must lose (for credits: percent of the credit floor)
 BURST_FACTOR = 2.0        # show the recent rate once it is this many times the long-run rate
 RESET_JITTER = 1.0        # a reading may come back this much higher without counting as a reset
 
@@ -281,13 +282,21 @@ def _since_reset(pts, cur):
     return seg
 
 
-def _rate(point, cur, now, min_drop):
-    """(burn per hour, seconds covered) from one snapshot to now; None when too short or too small to trust."""
-    dt_s = now - point[0]
-    drop = point[1] - cur
-    if dt_s < MIN_PACE_SPAN_S or drop < min_drop:
+def _rate(points, cur, now, min_span_s, min_drop):
+    """(burn per hour, seconds covered) measured from the highest snapshot at least min_span_s old.
+
+    points are newest first. The oldest of equal highs is used, so a flat stretch before the burn
+    counts, and a snapshot on the low side of a wobble never becomes the starting point.
+    None when no snapshot is old enough or the drop is too small to trust.
+    """
+    peak = None
+    for ts, val in points:
+        if now - ts >= min_span_s and (peak is None or val >= peak[1]):
+            peak = (ts, val)
+    if peak is None or peak[1] - cur < min_drop:
         return None
-    return drop / (dt_s / 3600.0), dt_s
+    span_s = now - peak[0]
+    return (peak[1] - cur) / (span_s / 3600.0), span_s
 
 
 def _fmt_rate(rate_hr, unit):
@@ -297,7 +306,7 @@ def _fmt_rate(rate_hr, unit):
 def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
     """Estimate burn rate and ETA to reserve/floor from passive probe snapshots.
 
-    The long-run rate runs from the oldest snapshot since the last reset. When the last hour burned
+    The long-run rate runs from the high-water mark since the last reset. When the last hour burned
     at least BURST_FACTOR times faster, both rates are shown and the ETA uses the recent one.
     """
     now = time.time() if now_ts is None else now_ts
@@ -316,7 +325,7 @@ def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
         if ts >= cutoff and ts < now and isinstance(val, (int, float)):
             pts.append((ts, float(val)))
     seg = _since_reset(pts, cur)
-    long_run = _rate(seg[-1], cur, now, 0.5) if seg else None
+    long_run = _rate(seg, cur, now, MIN_PACE_SPAN_S, 0.5)
     if not long_run:
         return ""
     rate_hr, span_s = long_run
@@ -324,7 +333,8 @@ def compute_pace(history, pool_name, state, pool_cfg, now_ts=None):
     unit = "credits/hr" if use_credits else "%/hr"
     shown = _fmt_rate(rate_hr, unit)
     last_hour = [p for p in seg if p[0] >= now - RECENT_WINDOW_S]
-    recent = _rate(last_hour[-1], cur, now, RECENT_MIN_DROP) if last_hour else None
+    min_drop = RECENT_MIN_DROP * (floor / 100.0 if use_credits else 1.0)
+    recent = _rate(last_hour, cur, now, RECENT_MIN_SPAN_S, min_drop)
     if recent and recent[0] >= BURST_FACTOR * rate_hr:
         shown = (f"{_fmt_rate(recent[0], unit)} in the last {fmt_duration(recent[1])} "
                  f"(~{shown} over {fmt_duration(span_s)})")
