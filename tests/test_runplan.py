@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures"
@@ -447,6 +448,9 @@ class Goals(unittest.TestCase):
     def test_deadline_forms(self):
         self.assertEqual(goals_mod.parse_by("+6h", NOW_TS), NOW_TS + 21600)
         self.assertEqual(goals_mod.parse_by("+1d 30m", NOW_TS), NOW_TS + 88200)
+        self.assertEqual(goals_mod.parse_by("+1h30m", NOW_TS), NOW_TS + 5400)   # units may run together
+        self.assertEqual(goals_mod.parse_by("+1d6h", NOW_TS), NOW_TS + 108000)
+        self.assertEqual(goals_mod.parse_by("+1.5h", NOW_TS), NOW_TS + 5400)
         self.assertEqual(goals_mod.parse_by(goals_mod.iso_utc(NOW_TS + 7200), NOW_TS), NOW_TS + 7200)
         self.assertEqual(goals_mod.parse_by("reset", NOW_TS, NOW_TS + 900.0), NOW_TS + 900.0)
         nxt = dt.datetime.fromtimestamp(NOW_TS) + dt.timedelta(hours=1)
@@ -465,12 +469,16 @@ class Goals(unittest.TestCase):
         self.assertEqual(goals_mod.parse_reset(1796757534, NOW_TS), 1796757534.0)
         self.assertEqual(goals_mod.parse_reset(goals_mod.iso_utc(NOW_TS + 60), NOW_TS), NOW_TS + 60)
         self.assertEqual(goals_mod.parse_reset("resets in 5h 9m", NOW_TS), NOW_TS + 18540)
+        self.assertEqual(goals_mod.parse_reset("resets in 5h9m", NOW_TS), NOW_TS + 18540)
+        self.assertEqual(goals_mod.parse_reset("resets in 2h 30min", NOW_TS), NOW_TS + 9000)
+        self.assertEqual(goals_mod.parse_reset("resets in 6 days 22 hours", NOW_TS), NOW_TS + 597600)
         day = dt.datetime.fromtimestamp(goals_mod.parse_reset("resets Dec 13 at 10pm", NOW_TS))
         self.assertEqual((day.month, day.day, day.hour, day.minute), (12, 13, 22, 0))
         hour = goals_mod.parse_reset("resets 4:30pm", NOW_TS)
         self.assertTrue(NOW_TS < hour <= NOW_TS + 86400)
         self.assertEqual((dt.datetime.fromtimestamp(hour).hour, dt.datetime.fromtimestamp(hour).minute), (16, 30))
-        for unknown in (None, "", "soon", 0, True, "resets Foo 99 at 10pm"):
+        for unknown in (None, "", "soon", 0, True, "resets Foo 99 at 10pm", "resets in 2 months",
+                        float("inf"), float("nan"), 10 ** 400):
             self.assertIsNone(goals_mod.parse_reset(unknown, NOW_TS))
         wins = states(self.picks)["claude"]["windows"]
         self.assertTrue(NOW_TS < wins[0]["reset_ts"] < NOW_TS + 8 * 86400)
@@ -493,6 +501,12 @@ class Goals(unittest.TestCase):
             goals_mod.set_spend({"claude": NOW_TS - 1}, now=NOW_TS)
         goals_mod.goals_path().write_text("[claude]\nmode = spend\nto = lots\nby = whenever\n[x\n", encoding="utf-8")
         self.assertEqual(goals_mod.load_goals(NOW_TS), {})  # an unreadable file is no goal, never a crash
+        # A hand-written [DEFAULT] is one more section: it never turns other pools into spend goals.
+        goals_mod.goals_path().write_text(
+            f"[DEFAULT]\nmode = spend\nby = {goals_mod.iso_utc(NOW_TS + 60)}\n[claude]\n", encoding="utf-8")
+        self.assertEqual(list(goals_mod.load_goals(NOW_TS)), ["DEFAULT"])
+        goals_mod.set_spend({"DEFAULT": NOW_TS + 120}, now=NOW_TS)  # and a pool may even be called that
+        self.assertEqual(goals_mod.load_goals(NOW_TS)["DEFAULT"]["by_ts"], NOW_TS + 120)
 
     def test_spend_goal_is_judged_against_the_rate_it_needs(self):
         goals = {"claude": spend(hours=5)}  # 79% left to use in 5 hours: needs 15.8 %/hr
@@ -544,6 +558,10 @@ class Goals(unittest.TestCase):
         keep5 = states(self.picks, claude=low, goals={"claude-fable": spend(to=95)})
         r = router.route("design-review", self.picks, keep5)
         self.assertEqual((r["model"], r["skipped"][0]), (None, ("fable", "10% left, needs 15%")))
+        # A goal is never stricter than save: past a 50% target the pool falls back to its reserve.
+        half = "Current week (all models): 60% used\nCurrent week (Fable): 0% used"
+        for goals in ({}, {"claude": spend(to=50)}):
+            self.assertEqual(router.route("bulk", self.picks, states(self.picks, claude=half, goals=goals))["model"], "opus")
         # Bought credits keep their floor: a spend goal on the plan does not spend them down.
         few = json.loads((FIX / "codex_limits.json").read_text())
         few["rateLimits"]["credits"]["balance"] = "1500"
@@ -552,12 +570,13 @@ class Goals(unittest.TestCase):
             self.assertEqual((r["model"], r["skipped"][0][0]), ("sol", "astra"))
 
     def args(self, **kw):
-        base = dict(pool=None, mode=None, by=None, to=100.0, owner_said="", yes=False, json=False, fresh=False)
+        base = dict(pool=None, mode=None, by=None, to=100.0, owner_said="", json=False, fresh=False)
         return argparse.Namespace(**{**base, **kw})
 
     def run_goal(self, **kw):
         out = io.StringIO()
         call = {k: kw.pop(k) for k in ("isatty", "ask", "states_fn") if k in kw}
+        call.setdefault("states_fn", lambda picks, fresh=False: {})  # never the live probes
         with contextlib.redirect_stdout(out):
             code = cli.run_goal(self.args(**kw), self.picks, now=NOW_TS, **call)
         return code, out.getvalue()
@@ -568,7 +587,7 @@ class Goals(unittest.TestCase):
         self.assertIn("--owner-said", str(refused.exception))
         self.assertEqual(goals_mod.load_goals(NOW_TS), {})
         code, out = self.run_goal(pool="claude", mode="spend", by="+6h", isatty=True, ask=lambda _: "n")
-        self.assertEqual((code, out.strip()), (0, "goal: not changed"))
+        self.assertEqual((code, out.strip()), (1, "goal: not changed"))  # a refusal is not a success
         self.assertEqual(goals_mod.load_goals(NOW_TS), {})
         asked = []
         code, out = self.run_goal(pool="claude", mode="spend", by="+6h", isatty=True, ask=lambda q: asked.append(q) or "y")
@@ -599,9 +618,37 @@ class Goals(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.run_goal(**bad)
 
+    def test_a_goal_is_about_the_window_now_open(self):
+        fake = lambda picks, fresh=False: {
+            "claude": {"windows": [{"left": 60.0, "reset_ts": NOW_TS + 7000}]},
+            "codex": {"windows": [{"left": 90.0, "reset_ts": NOW_TS + 500000}]},
+            "gemini": {"windows": [{"left": 50.0, "reset_ts": NOW_TS - 5}]},  # a reset already past is unknown
+            "grok": {"windows": []},
+        }
+        # A deadline past the reset ends at the reset, and says so.
+        code, out = self.run_goal(pool="claude", mode="spend", by="+3d", owner_said="use it", states_fn=fake)
+        self.assertEqual(goals_mod.load_goals(NOW_TS)["claude"]["by_ts"], NOW_TS + 7000)
+        self.assertIn("before that deadline, so the goal ends at the reset", out)
+        # A deadline well before the reset is kept, with the reset shown to the owner before they agree.
+        asked = []
+        self.run_goal(pool="codex", mode="spend", by="+2h", isatty=True, states_fn=fake,
+                      ask=lambda q: asked.append(q) or "y")
+        self.assertIn("its window does not reset until", asked[0])
+        self.assertEqual(goals_mod.load_goals(NOW_TS)["codex"]["by_ts"], NOW_TS + 7200)
+        # `all` to the reset skips pools with no reset known instead of failing the lot.
+        goals_mod.clear_goals(["claude", "codex"])
+        code, out = self.run_goal(pool="all", mode="spend", owner_said="use everything", states_fn=fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(goals_mod.load_goals(NOW_TS)), ["claude", "codex"])
+        for skipped in ("claude-fable", "gemini", "grok"):
+            self.assertIn(f"goal: skipped {skipped} (no reset time is known", out)
+
     def test_goal_command_end_to_end(self):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        offline = mock.patch.object(cli, "pool_states", lambda picks, fresh=False: {})  # never the live probes
+        with offline, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["goal", "claude", "spend", "--by", "+6h", "--yes"])  # no flag skips the owner
             self.assertEqual(cli.main(["goal", "claude", "spend", "--by", "+6h", "--owner-said", "use it up"]), 0)
             self.assertEqual(cli.main(["goal", "--json"]), 0)
             self.assertEqual(cli.main(["goal", "claude", "save"]), 0)

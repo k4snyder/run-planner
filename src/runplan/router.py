@@ -43,8 +43,8 @@ def strip_role(task, picks):
 def has_room(model, pool, state, installed_fn=None):
     """-> (ok, reason). Uninstalled CLIs are skipped; unknown usage is allowed but flagged.
 
-    A pool on save needs reserve x weight percent left. Under a spend goal it needs (100 - to) x weight
-    and anything above zero. Bought credits keep their own floor either way.
+    A pool on save needs reserve x weight percent left. A spend goal lowers what is kept to 100 - to
+    (never above the reserve) and then needs anything above zero. Bought credits keep their own floor.
     """
     binary = cli_binary(model.get("cmd"))
     if installed_fn and binary and not installed_fn(binary):
@@ -53,7 +53,8 @@ def has_room(model, pool, state, installed_fn=None):
         return False, f"CLI '{binary or pool.get('probe')}' not installed"
     goal = state.get("goal") or {}
     spend = goal.get("mode") == "spend"  # the owner wants this pool used: keep 100 - to, not the reserve
-    need = ((100.0 - goal["to"]) if spend else pool["reserve"]) * model["weight"]
+    keep = min(pool["reserve"], 100.0 - goal["to"]) if spend else pool["reserve"]
+    need = keep * model["weight"]
     left = state["left"]
     if left is None:
         return True, "usage unknown"

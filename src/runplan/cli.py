@@ -99,15 +99,13 @@ def _stdin_is_tty():
     return True
 
 
-def owner_agrees(owner_said, yes, action, isatty=None, ask=None):
-    """A spend goal is the owner's call: a terminal confirms it, anything else must quote the owner."""
+def owner_agrees(owner_said, action, isatty=None, ask=None):
+    """A spend goal is the owner's call: they confirm it at a terminal, anything else must quote them."""
     if (owner_said or "").strip():
         return True
     if not (_stdin_is_tty() if isatty is None else isatty):
         raise SystemExit('goal: a spend goal is the owner\'s call. With no terminal, pass '
                          '--owner-said "<the owner\'s words asking for it>"; never declare one on your own judgment.')
-    if yes:
-        return True
     try:
         reply = (ask or input)(f"{action}? [y/N] ")
     except EOFError:
@@ -125,8 +123,9 @@ def _goal_pools(spec, picks):
     return names
 
 
-def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=pool_states):
+def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=None):
     now = time.time() if now is None else now
+    states_fn = states_fn or pool_states
     if not a.pool or not a.mode:
         only = _goal_pools(a.pool, picks) if a.pool else None
         active = load_goals(now)
@@ -147,25 +146,43 @@ def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=pool_states):
     if not 0 < a.to <= 100:
         raise SystemExit(f"goal: --to must be above 0 and at most 100 (percent used), got {a.to:g}")
     by = (a.by or "reset").strip()
-    deadlines = {}
-    states = states_fn(picks, fresh=a.fresh) if by.lower() == "reset" else {}
+    every = a.pool.strip().lower() == "all"
+    states = states_fn(picks, fresh=a.fresh)  # zero-token readings: a goal is about the window now open
+    deadlines, notes = {}, {}
     for n in names:
+        if picks["pools"][n].get("probe") == "unlimited":
+            raise SystemExit(f"goal: {n} is unlimited; it needs no goal")
+        reset = binding_reset(states.get(n) or {})
+        reset = reset if reset and reset > now else None
+        if every and by.lower() == "reset" and reset is None:
+            print(f"goal: skipped {n} (no reset time is known; name it with --by HH:MM or +6h)")
+            continue
         try:
-            deadlines[n] = parse_by(by, now, binding_reset(states[n]) if states else None)
+            ts = parse_by(by, now, reset)
         except ValueError as e:
             raise SystemExit(f"goal: {n}: {e}")
-        if deadlines[n] <= now:
-            raise SystemExit(f"goal: {n}: the deadline {local_when(deadlines[n], now)} is not in the future")
-    what = ", ".join(f"{n} to {a.to:g}% used by {local_when(ts, now)}" for n, ts in deadlines.items())
-    if not owner_agrees(a.owner_said, a.yes, f"Declare a spend goal ({what})", isatty=isatty, ask=ask):
+        if ts <= now:
+            raise SystemExit(f"goal: {n}: the deadline {local_when(ts, now)} is not in the future")
+        if reset and ts > reset + 60:
+            notes[n] = f"its window resets {local_when(reset, now)}, before that deadline, so the goal ends at the reset"
+            ts = reset
+        elif reset and ts < reset - 60:
+            notes[n] = f"its window does not reset until {local_when(reset, now)}"
+        deadlines[n] = ts
+    if not deadlines:
+        raise SystemExit("goal: no pool to set a goal on")
+    what = ", ".join(f"{n} to {a.to:g}% used by {local_when(ts, now)}" + (f" [{notes[n]}]" if n in notes else "")
+                     for n, ts in deadlines.items())
+    if not owner_agrees(a.owner_said, f"Declare a spend goal ({what})", isatty=isatty, ask=ask):
         print("goal: not changed")
-        return 0
+        return 1
     try:
         set_spend(deadlines, to=a.to, owner_said=a.owner_said, now=now)
     except ValueError as e:
         raise SystemExit(f"goal: {e}")
     for n, ts in deadlines.items():
-        print(f"{n}: spend to {a.to:g}% used by {local_when(ts, now)} (in {fmt_duration(ts - now)})")
+        print(f"{n}: spend to {a.to:g}% used by {local_when(ts, now)} (in {fmt_duration(ts - now)})"
+              + (f"; {notes[n]}" if n in notes else ""))
     print("The goal ends at its deadline. `runplan goal <pool> save` ends it sooner; `runplan usage` shows the pace against it.")
     return 0
 
@@ -266,10 +283,9 @@ def main(argv=None):
                        help="show or declare a pool's goal: save (default) or spend by a deadline")
     g.add_argument("pool", nargs="?", help="a pool, a comma list, or all (omit to list every pool's goal)")
     g.add_argument("mode", nargs="?", choices=("spend", "save"), help="spend: use it up by --by; save: back to the reserve")
-    g.add_argument("--by", help="spend deadline: HH:MM, +6h, an ISO time, or reset (default: the pool's reset)")
+    g.add_argument("--by", help="spend deadline: HH:MM, +6h, +1h30m, an ISO time, or reset (default: the pool's reset)")
     g.add_argument("--to", type=float, default=100.0, help="percent used to reach (default 100)")
     g.add_argument("--owner-said", default="", help="the owner's words asking for the spend goal (required without a terminal)")
-    g.add_argument("--yes", action="store_true", help="skip the confirmation in a terminal")
     pk = sub.add_parser("picks", parents=[common], help="show the path to picks.ini (creating it if missing)")
     pk.add_argument("--show", action="store_true", help="print the contents of picks.ini")
 

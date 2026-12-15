@@ -126,7 +126,7 @@ fit their work (always propose edits and get the user's approval before writing)
 3. **Model.** Ranked models are tried best first. CLIs not on `PATH` are skipped. A model
    is picked when its pool has at least `reserve × weight` percent left (or, for Codex,
    enough bought credits). Heavy models drop out first as pools run low. Under a spend goal
-   the pool keeps `(100 − to) × weight` instead, so it is used until the goal's target.
+   the pool keeps `(100 − to) × weight` when that is lower, so it is used until the goal's target.
 4. **Unknown usage** (no probe, no budget) is allowed but flagged.
 
 ## 6. Running the plan (only after the user approves)

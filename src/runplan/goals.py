@@ -21,8 +21,15 @@ JUDGE_MIN_S = 3600        # ... and over no less than an hour
 
 _MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
-_DUR_RX = re.compile(r"(\d+(?:\.\d+)?)\s*(d|h|m)\b")
-_REL_RX = re.compile(r"^\+\s*(?:\d+(?:\.\d+)?\s*[dhm]\s*)+$", re.I)
+_UNIT_S = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
+# A unit may follow straight on from the last one ("1h30m") and may be spelled out ("30min").
+_DUR_RX = re.compile(r"(\d+(?:\.\d+)?)\s*(w(?:eeks?)?|d(?:ays?)?|h(?:(?:ou)?rs?)?|m(?:in(?:ute)?s?)?)(?![a-z])", re.I)
+_REL_RX = re.compile(r"^\+\s*(?:\d+(?:\.\d+)?\s*[wdhm]\s*)+$", re.I)
+
+
+def _duration(text):
+    """Seconds in '1h30m', '5h 9m' or '2 days'; 0 when there is none."""
+    return sum(float(n) * _UNIT_S[u[0].lower()] for n, u in _DUR_RX.findall(text))
 
 
 def goals_path():
@@ -57,15 +64,18 @@ def parse_reset(val, now):
     if val is None or val == "" or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val) if val > 86400 else None
+        try:
+            ts = float(val)
+        except OverflowError:
+            return None
+        return ts if math.isfinite(ts) and ts > 86400 else None
     s = str(val).strip()
     ts = parse_iso(s)
     if ts is not None:
         return ts
     low = s.lower()
     if " in " in f" {low}":
-        secs = sum(float(n) * {"d": 86400, "h": 3600, "m": 60}[u]
-                   for n, u in _DUR_RX.findall(f" {low}".split(" in ", 1)[1]))
+        secs = _duration(f" {low}".split(" in ", 1)[1])
         return now + secs if secs else None
     local = dt.datetime.fromtimestamp(now)
     m = re.search(r"([a-z]{3})[a-z]*\s+(\d{1,2}),?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", low)
@@ -113,7 +123,7 @@ def parse_by(s, now, reset_ts=None):
             cand += dt.timedelta(days=1)
         return cand.timestamp()
     if _REL_RX.match(s):
-        secs = sum(float(n) * {"d": 86400, "h": 3600, "m": 60}[u.lower()] for n, u in _DUR_RX.findall(s.lower()))
+        secs = _duration(s)
         if secs <= 0:
             raise ValueError(f"--by {s!r} must be a positive duration")
         return now + secs
@@ -134,12 +144,17 @@ def local_when(ts, now):
 
 # ---------------------------------------------------------------- storage
 
+def _parser():
+    # Every section is one pool. A private default section keeps [DEFAULT] from leaking into the others.
+    return configparser.ConfigParser(interpolation=None, default_section="~runplan-defaults~")
+
+
 def _read():
-    cp = configparser.ConfigParser(interpolation=None)
+    cp = _parser()
     try:
         cp.read(goals_path(), encoding="utf-8")
     except (configparser.Error, UnicodeDecodeError):
-        return configparser.ConfigParser(interpolation=None)  # an unreadable file means no goals
+        return _parser()  # an unreadable file means no goals
     return cp
 
 
