@@ -118,8 +118,9 @@ _BY_FORMS = _BY_TIMES + ", or reset"
 
 def _next_clock(hour, minute, now):
     """The next local hour:minute after now: today's while it is still ahead, otherwise tomorrow's."""
-    cand = dt.datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if cand.timestamp() <= now:
+    local = dt.datetime.fromtimestamp(now)
+    cand = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if cand <= local:  # wall clock: a time skipped by today's DST change has passed too
         cand += dt.timedelta(days=1)
     return cand.timestamp()
 

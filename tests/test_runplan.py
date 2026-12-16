@@ -982,6 +982,34 @@ class Goals(unittest.TestCase):
         self.assertEqual(goals_mod.parse_by("11:30pm", local_at(23, 29)), local_at(23, 30))
         self.assertEqual(goals_mod.parse_by("11:30pm", local_at(23, 31)), local_at(23, 30, days=1))
 
+    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset is POSIX-only")
+    def test_a_time_in_the_skipped_dst_hour_is_tomorrows_once_that_hour_has_passed(self):
+        old_tz = os.environ.get("TZ")
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+        self.addCleanup(restore_tz)  # registered before the change, so a failed check still restores the zone
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        if time.tzname != ("EST", "EDT"):
+            self.skipTest("no America/New_York zone data")
+
+        def utc(*when):
+            return dt.datetime(*when, tzinfo=dt.timezone.utc).timestamp()
+        # On 2027-03-14 the clocks jump from 02:00 EST to 03:00 EDT: 02:30 never shows on the wall.
+        after_gap = utc(2027, 3, 14, 7, 10)  # 03:10 EDT, so 02:30 has passed today
+        for form in ("2:30am", "02:30"):
+            got = goals_mod.parse_by(form, after_gap)
+            self.assertEqual(got, utc(2027, 3, 15, 6, 30), form)  # 2027-03-15 02:30 EDT
+            self.assertEqual(time.localtime(got)[:5], (2027, 3, 15, 2, 30), form)
+        before_gap = utc(2027, 3, 14, 6, 50)  # 01:50 EST: 02:30 is still ahead tonight, and lands an hour later
+        for form in ("2:30am", "02:30"):
+            self.assertEqual(goals_mod.parse_by(form, before_gap), utc(2027, 3, 14, 7, 30), form)  # 03:30 EDT
+
     def test_anything_else_is_refused_with_the_forms_that_work(self):
         for bad in ("13pm", "0am", "12:60pm", "24:00", "tonight", "12 noon pm", "00:30am", "9:5pm", "12",
                     "12 pm tonight", "midnight tonight", "noon tomorrow"):
@@ -1028,6 +1056,22 @@ class Goals(unittest.TestCase):
                       ask=lambda q: asked.append(q) or "n")
         self.assertRegex(asked[0], r"codex to 100% used by \S+ 00:00, in 24h\)\? \[y/N\] $")
 
+    def test_a_quoted_goal_is_saved_at_once_and_running_it_again_replaces_it(self):
+        # With --owner-said nothing is asked: the `in ...` line comes after the goal is saved, so the
+        # skill says to run the command again with the right --by when the line is not what was meant.
+        evening, said = local_at(20, 11), "use it up by 12 pm tonight"
+        code, out = self.run_goal(pool="claude", mode="spend", by="12pm", owner_said=said, now=evening)
+        self.assertEqual(out.splitlines()[0], "claude: spend to 100% used by 12:00, in 16h")
+        self.assertEqual(goals_mod.load_goals(evening)["claude"]["by_ts"], local_at(12, 0, days=1))
+        code, out = self.run_goal(pool="claude", mode="spend", by="00:00", owner_said=said, now=evening)
+        self.assertEqual(out.splitlines()[0], "claude: spend to 100% used by 00:00, in 3h 49m")
+        self.assertEqual({n: g["by_ts"] for n, g in goals_mod.load_goals(evening).items()},
+                         {"claude": local_at(0, 0, days=1)})  # replaced, not a second goal
+        skill = " ".join((ASSETS_DIR / "SKILL.md").read_text(encoding="utf-8").split())
+        for words in ("line is printed after the goal is saved", "again with the right `--by` (it replaces the goal)",
+                      "or `runplan goal <pool> save`, and tell them"):
+            self.assertTrue(words in skill, f"SKILL.md does not say: {words}")
+
     def test_a_deadline_more_than_a_year_away_is_refused(self):
         self.assertEqual(goals_mod.parse_by("+52w", NOW_TS), NOW_TS + 52 * 604800)
         for far in ("+367d", "+99999999w", "+999999999999999999999999w", "+" + "9" * 400 + "h",
@@ -1060,13 +1104,13 @@ class Goals(unittest.TestCase):
     def test_goal_command_end_to_end(self):
         out = io.StringIO()
         offline = mock.patch.object(cli, "pool_states", lambda picks, fresh=False: {})  # never the live probes
-        with offline, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        clock = mock.patch.object(time, "time", lambda: NOW_TS)  # the fixed test clock, never the real one
+        with offline, clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 cli.main(["goal", "claude", "spend", "--by", "+6h", "--yes"])  # no flag skips the owner
             self.assertEqual(cli.main(["goal", "claude", "spend", "--by", "+6h", "--owner-said", "use it up"]), 0)
             self.assertEqual(cli.main(["goal", "claude", "spend", "--by", "12am", "--owner-said", "by midnight"]), 0)
-            by = dt.datetime.fromtimestamp(goals_mod.load_goals()["claude"]["by_ts"])
-            self.assertEqual((by.hour, by.minute), (0, 0))
+            self.assertEqual(goals_mod.load_goals()["claude"]["by_ts"], local_at(0, 0, days=1))  # next local midnight
             self.assertEqual(cli.main(["goal", "--json"]), 0)
             self.assertEqual(cli.main(["goal", "claude", "save"]), 0)
         self.assertIn('"mode": "spend"', out.getvalue())

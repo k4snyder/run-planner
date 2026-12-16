@@ -90,8 +90,10 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    `--by` takes `HH:MM` (24-hour), `11:30pm`, `12am`, `noon` or `midnight` (each the next one),
    `+6h`, a local date-time `"YYYY-MM-DD HH:MM"`, an ISO time, or `reset`. When the owner's time
    reads two ways, such as "12 pm tonight" (noon, or midnight?), state your reading back or ask
-   before declaring, and pass an explicit `HH:MM` (`--by 00:00`) rather than their words. Check
-   that the `in 3h 49m` runplan prints matches what they meant: a time past today is tomorrow's.
+   before declaring, and pass an explicit `HH:MM` (`--by 00:00`) rather than their words. With
+   `--owner-said` the `in 3h 49m` line is printed after the goal is saved; check it against what
+   they meant (a time past today is tomorrow's). If it is not what they meant, run the command
+   again with the right `--by` (it replaces the goal) or `runplan goal <pool> save`, and tell them.
 5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
    customize it (`runplan picks`). If the Grok probe fails, show its own error in one line
    rather than guessing the cause: it may be an old `grok` (then the error says to update),
