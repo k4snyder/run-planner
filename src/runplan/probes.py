@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -174,10 +175,38 @@ def parse_codex_limits(result):
     return {"windows": windows, "details": details, "credits": credits, "note": note}
 
 
-def _jsonrpc_stdio(argv, msgs, want_id, timeout, what):
-    """Write JSON-RPC lines to a CLI's stdio server and return the reply whose id is want_id (cross-platform)."""
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+def _kill_tree(p):
+    """Kill a stdio server and everything it started. The npm `grok` is a node wrapper around the real
+    binary, so killing only the wrapper can leave the real agent running and holding the pipe."""
+    if os.name == "nt":
+        try:
+            done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            done = False
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # the server leads its own session, so its group is its tree
+            done = True
+        except OSError:  # ProcessLookupError: already gone; PermissionError: macOS, a group of zombies
+            done = False
+    if not done:
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def _jsonrpc_stdio(argv, msgs, want_id, timeout, what, env=None):
+    """Write JSON-RPC lines to a CLI's stdio server and return the reply whose id is want_id (cross-platform).
+
+    TimeoutError when no answer comes in time, EOFError when the server closes its output first (it exited).
+    On every path the server and anything it started are stopped before this returns.
+    """
+    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         text=True, encoding="utf-8", errors="replace", env=env, **group)
     q = queue.Queue()
 
     def _reader():
@@ -189,37 +218,52 @@ def _jsonrpc_stdio(argv, msgs, want_id, timeout, what):
         finally:
             q.put(None)
 
-    threading.Thread(target=_reader, daemon=True).start()
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    answered = False
     try:
-        p.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
-        p.stdin.flush()
+        try:
+            p.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
+            p.stdin.flush()
+        except OSError:  # it closed its input, so it has exited or is exiting; its output tells which
+            pass
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                raise TimeoutError(f"{what} gave no answer in {timeout:g}s")
             try:
                 line = q.get(timeout=remaining)
             except queue.Empty:
-                break
+                continue  # the deadline check above raises
             if line is None:
-                break
+                raise EOFError(f"{what} exited without an answer")
             try:
                 msg = json.loads(line)
             except ValueError:
                 continue
             if isinstance(msg, dict) and msg.get("id") == want_id:
+                answered = True
                 return msg
-        raise TimeoutError(f"{what} gave no answer")
     finally:
-        for stream in (p.stdin, p.stdout):
-            try:
-                if stream:
-                    stream.close()
-            except OSError:
-                pass
-        p.kill()
-        p.wait()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        if answered:
+            # A server that answered shuts down on end of input (grok in under a second) and its output
+            # closes; give it that chance, without reaping it. The kill below stays the backstop.
+            reader.join(timeout=1.5)
+        _kill_tree(p)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        # Closing stdout while the reader is blocked on it waits for whoever still holds the pipe,
+        # so close it only once the reader has seen the end.
+        reader.join(timeout=2)
+        if not reader.is_alive():
+            p.stdout.close()
 
 
 def probe_codex(timeout=20):
@@ -238,7 +282,7 @@ def probe_codex(timeout=20):
 
 
 _GROK_PERIODS = {"USAGE_PERIOD_TYPE_WEEKLY": "weekly", "USAGE_PERIOD_TYPE_MONTHLY": "monthly",
-                 "USAGE_PERIOD_TYPE_DAILY": "daily"}
+                 "USAGE_PERIOD_TYPE_DAILY": "daily", "USAGE_PERIOD_TYPE_UNSPECIFIED": "plan"}
 
 
 def _num(v):
@@ -252,22 +296,27 @@ def _num(v):
 
 def parse_grok_billing(result):
     """Grok Build's `_x.ai/billing` answer: percent of the plan's period used, the period and its end.
-    No percentage (and no on-demand cap to divide by) is unknown usage, never 100% left."""
-    cfg = (result or {}).get("config") if isinstance(result, dict) else None
+
+    Only creditUsagePercent tells the plan's headroom: the on-demand cap and spend are pay-as-you-go
+    money, not the plan. A missing or negative percent is unknown usage, never 100% left; over 100 is 0%.
+    """
+    cfg = result.get("config") if isinstance(result, dict) else None
     if not isinstance(cfg, dict):
         raise ValueError("grok billing has no config")
     used = _num(cfg.get("creditUsagePercent"))
-    if used is None:
-        cap, spent = _num(cfg.get("onDemandCap")), _num(cfg.get("onDemandUsed"))
-        if cap and cap > 0 and spent is not None:
-            used = spent / cap * 100.0
-    if used is None:
+    if used is None or used < 0:
         raise ValueError("grok billing gave no usage percent")
-    period = cfg.get("currentPeriod") if isinstance(cfg.get("currentPeriod"), dict) else {}
-    ptype = str(period.get("type") or "")
-    label = _GROK_PERIODS.get(ptype) or (ptype.replace("USAGE_PERIOD_TYPE_", "").lower() or "plan")
-    reset = period.get("end") or cfg.get("billingPeriodEnd") or ""
-    left = round(min(100.0, max(0.0, 100.0 - used)), 1)
+    period = cfg.get("currentPeriod")
+    if period is None:  # no period at all: the billing cycle's end is the reset
+        period, reset = {}, cfg.get("billingPeriodEnd")
+    elif isinstance(period, dict):
+        reset = period.get("end")  # never the cycle's end, which can be later than this period's
+    else:
+        period, reset = {}, None
+    ptype = period.get("type") if isinstance(period.get("type"), str) else ""
+    label = _GROK_PERIODS.get(ptype) or ptype.replace("USAGE_PERIOD_TYPE_", "").lower() or "plan"
+    reset = reset if isinstance(reset, str) else ""
+    left = round(max(0.0, 100.0 - used), 1)
     return {"windows": {label: left}, "details": {label: [{"label": label, "left": left, "reset": reset}]},
             "credits": None, "note": ""}
 
@@ -281,7 +330,13 @@ def probe_grok(timeout=20):
         {"jsonrpc": "2.0", "id": 2, "method": "_x.ai/billing", "params": {}},
     ]
     exe = shutil.which("grok") or "grok"
-    msg = _jsonrpc_stdio([exe, "agent", "stdio"], msgs, 2, timeout, "grok agent stdio")
+    # --no-leader: a local agent of its own even when grok's config turns leader mode on.
+    # GROK_DISABLE_AUTOUPDATER: no update check or background update from a probe.
+    env = {**os.environ, "GROK_DISABLE_AUTOUPDATER": "1"}
+    try:
+        msg = _jsonrpc_stdio([exe, "agent", "--no-leader", "stdio"], msgs, 2, timeout, "grok agent stdio", env=env)
+    except EOFError as e:  # e.g. a grok too old for --no-leader, which stops at the flag
+        raise RuntimeError(f"{e}; update grok or set a manual budget") from None
     err = msg.get("error")
     if isinstance(err, dict):
         if err.get("code") == -32601:

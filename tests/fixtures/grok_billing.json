@@ -1,8 +1,8 @@
-{"config": {"creditUsagePercent": 16.0,
+{"config": {"creditUsagePercent": 27.5,
             "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
-                              "start": "2026-12-03T15:36:08.000000+00:00",
-                              "end": "2026-12-10T15:36:08.000000+00:00"},
+                              "start": "2026-12-07T09:00:00.000000+00:00",
+                              "end": "2026-12-14T09:00:00.000000+00:00"},
             "onDemandCap": {"val": 0}, "onDemandUsed": {"val": 0}, "prepaidBalance": {"val": 0},
             "isUnifiedBillingUser": true,
-            "billingPeriodStart": "2026-12-03T15:36:08.000000+00:00",
-            "billingPeriodEnd": "2026-12-10T15:36:08.000000+00:00"}}
+            "billingPeriodStart": "2026-12-07T09:00:00.000000+00:00",
+            "billingPeriodEnd": "2026-12-14T09:00:00.000000+00:00"}}

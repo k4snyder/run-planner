@@ -24,7 +24,7 @@ None of these probes spend model tokens, and `runplan` executes them in parallel
 | **Claude Code** | `claude -p /usage --output-format json` | Weekly % used (all models + Fable separately), session % used when present, and reset timestamps; footer usage tips are ignored |
 | **Antigravity (`agy`)** | `agy usage --json` | Remaining fraction and ISO reset timestamps per bucket (`5h` and `weekly`) |
 | **Codex** | `codex app-server` JSON-RPC `account/rateLimits/read` | `5h` and `weekly` % used, Unix reset timestamps, bought credit balance, and whether plan limits are exhausted |
-| **Grok** | Manual only (no headless usage CLI; `/usage` is interactive TUI-only) | Set via `runplan budget grok <percent>` (flagged as stale after 7 days) |
+| **Grok** | `grok agent --no-leader stdio` (ACP JSON-RPC) `_x.ai/billing`, no prompt sent | Percent of the plan's current period used and the period's end; a pool still on `probe = manual` uses `runplan budget grok <percent>` (flagged as stale after 7 days) |
 
 **Failure policy:** If a vendor changes its output format or a probe times out, `runplan` fails soft — it falls back to a manual budget if you set one, or marks the pool `usage unknown` with a warning rather than crashing.
 

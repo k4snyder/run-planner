@@ -455,12 +455,18 @@ def doctor(installed_fn=None, env_path=None, picks_path=None):
     picks_file = Path(picks_path).expanduser() if picks_path else config_dir() / "picks.ini"
     picks_ok = False
     picks_err = ""
+    hints = []
     if picks_file.exists():
         try:
-            load_picks(picks_file, quiet=True)
+            picks = load_picks(picks_file, quiet=True)
             picks_ok = True
         except SystemExit as e:
             picks_err = str(e)
+        else:
+            # A picks.ini seeded before the grok probe existed still says manual.
+            grok = picks["pools"].get("grok")
+            if grok is not None and grok.get("probe", "manual") == "manual" and installed_fn("grok"):
+                hints.append("grok can report its own usage: set `probe = grok` under [pool.grok]")
 
     clis = []
     for name, (dest, _) in _user_skill_targets().items():
@@ -490,5 +496,6 @@ def doctor(installed_fn=None, env_path=None, picks_path=None):
         "picks_exists": picks_file.exists(),
         "picks_ok": picks_ok,
         "picks_err": picks_err,
+        "hints": hints,
         "clis": clis,
     }

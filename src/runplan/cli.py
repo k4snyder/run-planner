@@ -377,6 +377,8 @@ def main(argv=None):
             if not rep["picks_ok"]:
                 issues.append("picks")
                 print("    fix: run `runplan picks` to create or inspect picks.ini")
+            for h in rep["hints"]:
+                print(f"    hint: {h}")
             for c in rep["clis"]:
                 cli_s = "installed" if c["cli_installed"] else "not found"
                 sk_s = f"skill v{c['skill_version']}" if c["skill_installed"] else "no skill"
