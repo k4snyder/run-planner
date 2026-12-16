@@ -89,8 +89,9 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
 5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
    customize it (`runplan picks`). If the Grok probe fails, show its own error in one line
    rather than guessing the cause: it may be an old `grok` (then the error says to update),
-   not being signed in, a team plan, or an answer without a usage percent. If the user wants
-   a number meanwhile, a manual budget (`runplan budget grok <percent>`) is the fallback.
+   grok stopping at startup (its own error follows "exited without an answer"), not being
+   signed in, a team plan, or an answer without a usage percent. If the user wants a number
+   meanwhile, a manual budget (`runplan budget grok <percent>`) is the fallback.
    A `picks.ini` created before 0.4.0 keeps `probe = manual` for Grok; to switch, set
    `probe = grok` under `[pool.grok]`.
 

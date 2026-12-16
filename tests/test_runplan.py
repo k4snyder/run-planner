@@ -68,12 +68,36 @@ def spend(hours=5.0, to=100.0):
 
 def _running(pid):
     """Whether our process pid still runs; a zombie waiting for its reaper has stopped."""
+    if os.name == "nt":  # os.kill(pid, 0) would terminate it there, so ask for its exit code instead
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:  # no such process any more
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except OSError:  # gone, or the pid now belongs to someone else
         return False
     stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return bool(stat) and not stat.startswith("Z")
+
+
+def _stop(pid):
+    """Kill a process a failing test would otherwise leave behind."""
+    try:
+        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)  # SIGTERM is TerminateProcess there
+    except OSError:
+        pass
 
 
 class GrokBilling(unittest.TestCase):
@@ -172,17 +196,37 @@ class GrokBilling(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, text):
                     probes.probe_grok()
 
-    def test_a_grok_that_stops_at_once_says_to_update(self):
+    def test_a_grok_that_stops_at_once_shows_why(self):
         real = probes._jsonrpc_stdio
-        def old_grok(argv, *a, **k):  # a grok without --no-leader exits at the unknown flag
-            return real([sys.executable, "-c", "import sys; sys.exit(2)"], *a, **k)
-        t0 = time.monotonic()
-        with mock.patch.object(probes, "_jsonrpc_stdio", old_grok):
-            with self.assertRaises(RuntimeError) as cm:
-                probes.probe_grok()
-        self.assertEqual(str(cm.exception),
-                         "grok agent stdio exited without an answer; update grok or set a manual budget")
-        self.assertLess(time.monotonic() - t0, 10)  # not the 20 s timeout
+        stops = (
+            # A grok from before --no-leader: clap's usage error, which ends with a pointer to --help.
+            ("error: unexpected argument '--no-leader' found\n\nUsage: grok agent [OPTIONS] [COMMAND]\n\n"
+             "For more information, try '--help'.\n", 2,
+             "grok agent stdio exited without an answer: error: unexpected argument '--no-leader' found; "
+             "update grok or set a manual budget"),
+            # A current grok that cannot start: its own reason, not a guess that it is too old.
+            ("error: failed to parse config.toml\n", 1,
+             "grok agent stdio exited without an answer: error: failed to parse config.toml; or set a manual budget"),
+            ("", 1, "grok agent stdio exited without an answer or an error message; "
+                    "check that `grok --version` works, or set a manual budget"),
+        )
+        for stderr, code, expected in stops:
+            def grok(argv, *a, **k):
+                child = f"import sys; sys.stderr.write({stderr!r}); sys.exit({code})"
+                return real([sys.executable, "-c", child], *a, **k)
+            t0 = time.monotonic()
+            with mock.patch.object(probes, "_jsonrpc_stdio", grok):
+                with self.assertRaises(RuntimeError) as cm:
+                    probes.probe_grok()
+            self.assertEqual(str(cm.exception), expected)
+            self.assertLess(time.monotonic() - t0, 10)  # not the 20 s timeout
+
+    def test_the_docs_name_the_command_the_probe_runs(self):
+        cmd = "grok agent --no-leader stdio"  # the argv test_probe_asks_for_billing_and_reads_errors pins
+        for doc in (ROOT / "README.md", EXAMPLE, ROOT / "docs" / "COMPATIBILITY.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertIn(cmd, text, doc.name)
+            self.assertNotIn("grok agent stdio", text, doc.name)
 
 
 class StdioServer(unittest.TestCase):
@@ -218,13 +262,65 @@ class StdioServer(unittest.TestCase):
 
     def test_a_server_that_exits_at_once_is_reported_at_once(self):
         t0 = time.monotonic()
-        with self.assertRaisesRegex(EOFError, "test server exited without an answer"):
+        with self.assertRaisesRegex(EOFError, "test server exited without an answer") as cm:
             self.rpc("import sys; sys.exit(2)", timeout=30)
         self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual((str(cm.exception), cm.exception.stderr), ("test server exited without an answer", []))
 
-    @unittest.skipIf(os.name == "nt", "process groups are POSIX; Windows stops the tree with taskkill /T")
+    def test_a_server_that_exits_at_once_says_why(self):
+        # Its stderr is read: the reason is the last line that mentions an error, not the "try --help" after it.
+        server = ("import sys\n"
+                  "print('loading config', file=sys.stderr)\n"
+                  "print('error: failed to parse config.toml', file=sys.stderr)\n"
+                  "print(file=sys.stderr)\n"
+                  "print(\"For more information, try '--help'.\", file=sys.stderr)\n"
+                  "sys.exit(1)\n")
+        with self.assertRaises(EOFError) as cm:
+            self.rpc(server, timeout=30)
+        self.assertEqual(str(cm.exception), "test server exited without an answer: error: failed to parse config.toml")
+        self.assertEqual(cm.exception.stderr, ["loading config", "error: failed to parse config.toml",
+                                               "For more information, try '--help'."])
+        with self.assertRaises(EOFError) as cm:
+            self.rpc("import sys; sys.exit('no such account')", timeout=30)  # no error word: the last line
+        self.assertEqual(str(cm.exception), "test server exited without an answer: no such account")
+
+    def test_a_chatty_server_is_drained_and_only_its_last_lines_are_kept(self):
+        # Megabytes of stderr, more than a pipe holds: an undrained pipe would stall the server until the timeout.
+        chatter = "for i in range(20000): print('log line', i, 'x' * 100, file=sys.stderr)\n"
+        answer = ("import json, sys\n" + chatter +
+                  "sys.stdin.readline()\n"
+                  "print(json.dumps({'id': 1, 'result': 'ok'}), flush=True)\n")
+        self.assertEqual(self.rpc(answer, timeout=20)["result"], "ok")
+        exits = "import sys\n" + chatter + "print('fatal: ' + 'y' * 1000, file=sys.stderr)\nsys.exit(1)\n"
+        with self.assertRaises(EOFError) as cm:
+            self.rpc(exits, timeout=20)
+        said = cm.exception.stderr
+        self.assertEqual((len(said), said[-2]), (20, "log line 19999 " + "x" * 100))
+        self.assertEqual(said[-1], ("fatal: " + "y" * 1000)[:300])
+        self.assertTrue(str(cm.exception).endswith(said[-1]))
+
+    def test_a_server_that_answered_may_finish_shutting_down(self):
+        # grok needs about 0.7 s after end of input to shut down cleanly; a kill at once would cut that off.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "shut-down"
+            server = (
+                "import json, sys, time\n"
+                "sys.stdin.readline()\n"
+                "print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+                "sys.stdin.read()\n"
+                "time.sleep(0.3)\n"
+                f"open({str(marker)!r}, 'w').close()\n"
+            )
+            t0 = time.monotonic()
+            self.rpc(server)
+            took = time.monotonic() - t0
+            self.assertTrue(marker.exists(), "the server was killed before it finished shutting down")
+        self.assertLess(took, 1.5 + 3)  # the wait ends when the server does; slow runners get room
+
     def test_what_the_server_started_is_stopped_too(self):
         # Like the npm grok, a wrapper whose real process shares its output; this one also ignores end of input.
+        # On Windows npm's grok.cmd runs node, which runs the real binary: only taskkill /T reaches them, and
+        # only the process group does on POSIX. Killing just the server would leave its child running.
         server = (
             "import json, subprocess, sys, time\n"
             "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
@@ -241,7 +337,7 @@ class StdioServer(unittest.TestCase):
             time.sleep(0.1)
         alive = _running(pid)
         if alive:  # do not leave it behind when this fails
-            os.kill(pid, signal.SIGKILL)
+            _stop(pid)
         self.assertFalse(alive, "the server's child outlived the call")
 
 

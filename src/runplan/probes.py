@@ -1,4 +1,5 @@
 """Zero-cost usage probes (parallel), cache, manual budgets, and rolling burn-rate pace."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import configparser
 import datetime as dt
@@ -176,8 +177,9 @@ def parse_codex_limits(result):
 
 
 def _kill_tree(p):
-    """Kill a stdio server and everything it started. The npm `grok` is a node wrapper around the real
-    binary, so killing only the wrapper can leave the real agent running and holding the pipe."""
+    """Kill a stdio server and what it started: its process group on POSIX, the tree `taskkill /T` finds
+    on Windows. The npm `grok` is a node wrapper around the real binary, so killing only the wrapper can
+    leave the real agent running and holding the pipe."""
     if os.name == "nt":
         try:
             done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
@@ -197,17 +199,30 @@ def _kill_tree(p):
             pass
 
 
+_ERROR_WORD = re.compile(r"error\b|\bfatal\b|\bpanicked\b", re.I)  # error, Error:, TypeError:, fatal, panicked
+
+
+def _why_it_stopped(lines):
+    """The stderr line most likely to say why a server stopped: the last one that mentions an error, else
+    the last one. A usage error ends with "For more information, try '--help'", so the last alone is not it."""
+    return next((s for s in reversed(lines) if _ERROR_WORD.search(s)), lines[-1] if lines else "")
+
+
 def _jsonrpc_stdio(argv, msgs, want_id, timeout, what, env=None):
     """Write JSON-RPC lines to a CLI's stdio server and return the reply whose id is want_id (cross-platform).
 
-    TimeoutError when no answer comes in time, EOFError when the server closes its output first (it exited).
-    On every path the server and anything it started are stopped before this returns.
+    TimeoutError when no answer comes in time. EOFError when the server closes its output first (it exited):
+    the message ends with the stderr line most likely to say why, and .stderr holds the last lines written there.
+    Before this returns, the server and what it started are killed as far as _kill_tree reaches: on POSIX its
+    process group, on Windows the tree `taskkill /T` finds. A process that left the group (setsid, setpgid),
+    or on Windows one whose parent had already exited, is not reached.
     """
     group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
              else {"start_new_session": True})
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, encoding="utf-8", errors="replace", env=env, **group)
     q = queue.Queue()
+    said, said_lock = deque(maxlen=20), threading.Lock()
 
     def _reader():
         try:
@@ -218,8 +233,21 @@ def _jsonrpc_stdio(argv, msgs, want_id, timeout, what, env=None):
         finally:
             q.put(None)
 
+    def _stderr_reader():
+        # Drained all along, so a chatty server never stalls on a full pipe; only the last lines are kept,
+        # cut short, for the error when it stops without answering.
+        try:
+            for chunk in iter(lambda: p.stderr.readline(4096), ""):
+                if chunk.strip():
+                    with said_lock:
+                        said.append(chunk.strip()[:300])
+        except (OSError, ValueError):
+            pass
+
     reader = threading.Thread(target=_reader, daemon=True)
+    err_reader = threading.Thread(target=_stderr_reader, daemon=True)
     reader.start()
+    err_reader.start()
     answered = False
     try:
         try:
@@ -237,7 +265,7 @@ def _jsonrpc_stdio(argv, msgs, want_id, timeout, what, env=None):
             except queue.Empty:
                 continue  # the deadline check above raises
             if line is None:
-                raise EOFError(f"{what} exited without an answer")
+                break  # it exited without answering: reported below, once its stderr has been read
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -259,11 +287,19 @@ def _jsonrpc_stdio(argv, msgs, want_id, timeout, what, env=None):
             p.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        # Closing stdout while the reader is blocked on it waits for whoever still holds the pipe,
-        # so close it only once the reader has seen the end.
-        reader.join(timeout=2)
-        if not reader.is_alive():
-            p.stdout.close()
+        # Closing a pipe while its reader is blocked on it waits for whoever still holds the pipe,
+        # so close each one only once its reader has seen the end.
+        end = time.monotonic() + 2
+        for t, pipe in ((reader, p.stdout), (err_reader, p.stderr)):
+            t.join(timeout=max(0.0, end - time.monotonic()))
+            if not t.is_alive():
+                pipe.close()
+    with said_lock:
+        lines = list(said)
+    why = _why_it_stopped(lines)
+    err = EOFError(f"{what} exited without an answer" + (f": {why}" if why else ""))
+    err.stderr = lines
+    raise err
 
 
 def probe_codex(timeout=20):
@@ -321,9 +357,15 @@ def parse_grok_billing(result):
             "credits": None, "note": ""}
 
 
+# A grok given a flag or command it does not know stops with a usage error that names it (clap: "error:
+# unexpected argument '--no-leader' found"); only then is updating grok the answer.
+_GROK_TOO_OLD = re.compile(r"no-leader|unexpected argument|unrecognized (?:option|argument|subcommand)"
+                           r"|unknown (?:option|flag|argument|command|subcommand)", re.I)
+
+
 def probe_grok(timeout=20):
-    """Ask Grok Build's agent server (`grok agent stdio`, ACP JSON-RPC) for `_x.ai/billing`. No prompt is sent,
-    so it spends no tokens. Grok Build's own `grok usage` needs its daemon route; this works on either route."""
+    """Ask Grok Build's agent server (`grok agent --no-leader stdio`, ACP JSON-RPC) for `_x.ai/billing`. No prompt
+    is sent, so it spends no tokens. Grok Build's own `grok usage` needs its daemon route; this works on either."""
     msgs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": 1, "clientCapabilities": {}}},
@@ -335,8 +377,14 @@ def probe_grok(timeout=20):
     env = {**os.environ, "GROK_DISABLE_AUTOUPDATER": "1"}
     try:
         msg = _jsonrpc_stdio([exe, "agent", "--no-leader", "stdio"], msgs, 2, timeout, "grok agent stdio", env=env)
-    except EOFError as e:  # e.g. a grok too old for --no-leader, which stops at the flag
-        raise RuntimeError(f"{e}; update grok or set a manual budget") from None
+    except EOFError as e:  # it stopped before answering; its own error line is in the message
+        said = getattr(e, "stderr", None) or []
+        if any(_GROK_TOO_OLD.search(s) for s in said):  # e.g. a grok from before --no-leader
+            raise RuntimeError(f"{e}; update grok or set a manual budget") from None
+        if said:  # a bad config, a broken install, ...: grok said why, so do not guess
+            raise RuntimeError(f"{e}; or set a manual budget") from None
+        raise RuntimeError("grok agent stdio exited without an answer or an error message; "
+                           "check that `grok --version` works, or set a manual budget") from None
     err = msg.get("error")
     if isinstance(err, dict):
         if err.get("code") == -32601:
