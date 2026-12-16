@@ -115,11 +115,20 @@ def parse_claude_usage(text):
 
 def probe_claude():
     exe = shutil.which("claude") or "claude"
-    out = subprocess.run([exe, "-p", "/usage", "--output-format", "json"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+    # /usage spends no tokens, but `claude -p` sets up a whole session around it. For a reading:
+    # --no-session-persistence: no transcript is saved, so probes do not pile up resumable sessions.
+    # --strict-mcp-config (with no --mcp-config): none of the user's MCP servers or connectors start.
+    # disableAllHooks: none of the user's, project's or plugins' hooks run.
+    argv = [exe, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+            "--settings", '{"disableAllHooks":true}']
+    out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                          timeout=60, stdin=subprocess.DEVNULL)
-    if out.returncode != 0:
-        raise RuntimeError(f"claude /usage exited {out.returncode}")
+    if out.returncode != 0:  # say why: claude's own error line, e.g. an older claude stopping at a flag above
+        why = _why_it_stopped([s.strip()[:200] for s in (out.stderr or "").splitlines() if s.strip()])
+        msg = f"claude /usage exited {out.returncode}" + (f": {why}" if why else "")
+        if re.search(r"unknown option|unrecognized option", why, re.I):
+            msg += "; update Claude Code (`claude update`) or set a manual budget"
+        raise RuntimeError(msg)
     return parse_claude_usage(json.loads(out.stdout).get("result") or "")
 
 

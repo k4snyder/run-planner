@@ -4,6 +4,7 @@ import datetime as dt
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -421,6 +422,45 @@ class Parsers(unittest.TestCase):
         self.assertIn("usage check failed", st["claude"]["warn"])
         r = router.route("bulk", picks, st)
         self.assertEqual((r["model"], r["why"]), ("opus", "usage unknown"))
+
+    def test_claude_probe_runs_quietly(self):
+        seen = []
+        def run(argv, **kw):
+            seen.append((argv, kw))
+            answer = {"type": "result", "result": (FIX / "claude_usage.txt").read_text(encoding="utf-8")}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
+        with mock.patch.object(probes.shutil, "which", lambda b, *a, **k: "/bin/claude" if b == "claude" else None), \
+                mock.patch.object(probes.subprocess, "run", run):
+            self.assertEqual(probes.probe_claude()["windows"], {"all models": 79.0, "Fable": 92.0})
+        [(argv, kw)] = seen
+        # No saved session, none of the user's MCP servers, none of their hooks.
+        self.assertEqual(argv, ["/bin/claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence",
+                                "--strict-mcp-config", "--settings", '{"disableAllHooks":true}'])
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"disableAllHooks": True})
+        self.assertIs(kw["stdin"], subprocess.DEVNULL)
+        cmd = shlex.join(["claude"] + argv[1:])
+        self.assertIn(cmd, (ROOT / "docs" / "COMPATIBILITY.md").read_text(encoding="utf-8"))
+
+    def test_claude_probe_says_why_it_stopped(self):
+        def stops_with(err):
+            return lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", err)
+
+        with mock.patch.object(probes.shutil, "which", lambda b, *a, **k: "/bin/claude" if b == "claude" else None):
+            # An older claude stops at the first flag it does not know: updating it is the answer.
+            with mock.patch.object(probes.subprocess, "run", stops_with("error: unknown option '--no-session-persistence'\n")), \
+                    self.assertRaises(RuntimeError) as e:
+                probes.probe_claude()
+            self.assertIn("unknown option '--no-session-persistence'", str(e.exception))
+            self.assertIn("update Claude Code", str(e.exception))
+            # Any other failure is shown in claude's own words, with no guess.
+            with mock.patch.object(probes.subprocess, "run", stops_with("Starting\nError: Invalid API key · Please run /login\n")), \
+                    self.assertRaises(RuntimeError) as e:
+                probes.probe_claude()
+            self.assertIn("Invalid API key", str(e.exception))
+            self.assertNotIn("update Claude Code", str(e.exception))
+            with mock.patch.object(probes.subprocess, "run", stops_with("")), self.assertRaises(RuntimeError) as e:
+                probes.probe_claude()
+            self.assertEqual(str(e.exception), "claude /usage exited 1")
 
     def test_agy_takes_tightest_bucket_and_preserves_both_windows(self):
         r = probes.parse_agy_usage(json.loads((FIX / "agy_usage.json").read_text()))

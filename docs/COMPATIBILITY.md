@@ -21,7 +21,7 @@ None of these probes spend model tokens, and `runplan` executes them in parallel
 
 | CLI | Command / Protocol | Data returned |
 |-----|--------------------|---------------|
-| **Claude Code** | `claude -p /usage --output-format json` | Weekly % used (all models + Fable separately), session % used when present, and reset timestamps; footer usage tips are ignored |
+| **Claude Code** | `claude -p /usage --output-format json --no-session-persistence --strict-mcp-config --settings '{"disableAllHooks":true}'`: a reading saves no session, starts none of your MCP servers or connectors, and runs none of your user, project or plugin hooks (organization-managed hooks still run); checked on `2.1.346` (a claude without these flags stops at the first flag it does not know, and the probe fails soft with claude's own error and a note to update Claude Code) | Weekly % used (all models + Fable separately), session % used when present, and reset timestamps; footer usage tips are ignored |
 | **Antigravity (`agy`)** | `agy usage --json` | Remaining fraction and ISO reset timestamps per bucket (`5h` and `weekly`) |
 | **Codex** | `codex app-server` JSON-RPC `account/rateLimits/read` | `5h` and `weekly` % used, Unix reset timestamps, bought credit balance, and whether plan limits are exhausted |
 | **Grok** | `grok agent --no-leader stdio` (ACP JSON-RPC) `_x.ai/billing`, no prompt sent; checked on `1.0.112` (a grok that does not know `--no-leader` stops at the flag, and the probe's error says to update) | Percent of the plan's current period used and the period's end; a pool still on `probe = manual` uses `runplan budget grok <percent>` (flagged as stale after 7 days) |
