@@ -23,8 +23,10 @@ _MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 _UNIT_S = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
 # A unit may follow straight on from the last one ("1h30m") and may be spelled out ("30min").
-_DUR_RX = re.compile(r"(\d+(?:\.\d+)?)\s*(w(?:eeks?)?|d(?:ays?)?|h(?:(?:ou)?rs?)?|m(?:in(?:ute)?s?)?)(?![a-z])", re.I)
-_REL_RX = re.compile(r"^\+\s*(?:\d+(?:\.\d+)?\s*[wdhm]\s*)+$", re.I)
+_UNIT = r"(?:w(?:eeks?)?|d(?:ays?)?|h(?:(?:ou)?rs?)?|m(?:in(?:ute)?s?)?)(?![a-z])"
+_DUR_RX = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNIT})", re.I)
+_REL_RX = re.compile(rf"^\+\s*(?:\d+(?:\.\d+)?\s*{_UNIT}\s*)+$", re.I)  # '--by' takes the same units
+MAX_AHEAD_S = 366 * 86400  # a deadline further off than this is refused
 
 
 def _duration(text):
@@ -126,11 +128,18 @@ def parse_by(s, now, reset_ts=None):
         secs = _duration(s)
         if secs <= 0:
             raise ValueError(f"--by {s!r} must be a positive duration")
+        if secs > MAX_AHEAD_S:  # checked before adding: a huge number overflows a date
+            raise ValueError(_TOO_FAR.format(s))
         return now + secs
     ts = parse_iso(s)
     if ts is None:
         raise ValueError(f"bad --by {s!r}; use HH:MM, +6h, an ISO time or reset")
+    if ts - now > MAX_AHEAD_S:
+        raise ValueError(_TOO_FAR.format(s))
     return ts
+
+
+_TOO_FAR = "--by {!r} is more than a year away; a deadline more than a year away is not accepted"
 
 
 def local_when(ts, now):

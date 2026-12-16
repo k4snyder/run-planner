@@ -643,6 +643,43 @@ class Goals(unittest.TestCase):
         for skipped in ("claude-fable", "gemini", "grok"):
             self.assertIn(f"goal: skipped {skipped} (no reset time is known", out)
 
+    def test_deadline_takes_the_unit_spellings_reset_text_takes(self):
+        for good, secs in (("+1hr", 3600), ("+90min", 5400), ("+2 hours", 7200), ("+1d 6hrs", 108000),
+                           ("+1 week", 604800), ("+90MIN", 5400), ("+2 Days", 172800), ("+1H30M", 5400)):
+            self.assertEqual(goals_mod.parse_by(good, NOW_TS), NOW_TS + secs, good)
+        for bad in ("+1h30", "+h", "+0m", "+1x", "6h", "", "+2 months"):
+            with self.assertRaises(ValueError, msg=bad):
+                goals_mod.parse_by(bad, NOW_TS)
+
+    def test_a_deadline_more_than_a_year_away_is_refused(self):
+        self.assertEqual(goals_mod.parse_by("+52w", NOW_TS), NOW_TS + 52 * 604800)
+        for far in ("+367d", "+99999999w", "+999999999999999999999999w", "+" + "9" * 400 + "h",
+                    "9999-01-01T00:00:00Z", goals_mod.iso_utc(NOW_TS + 367 * 86400)):
+            with self.assertRaises(ValueError) as e:
+                goals_mod.parse_by(far, NOW_TS)
+            self.assertIn("a deadline more than a year away is not accepted", str(e.exception))
+            with self.assertRaises(SystemExit) as refused:  # one sentence through the command, no traceback
+                self.run_goal(pool="claude", mode="spend", by=far, owner_said="use it")
+            self.assertIn("more than a year away", str(refused.exception))
+        self.assertEqual(goals_mod.load_goals(NOW_TS), {})
+
+    def test_owner_is_checked_before_any_probe(self):
+        probed = []
+        stub = lambda picks, fresh=False: probed.append(fresh) or {}
+        with self.assertRaises(SystemExit) as refused:
+            self.run_goal(pool="claude", mode="spend", by="+6h", isatty=False, states_fn=stub)
+        self.assertIn("--owner-said", str(refused.exception))
+        self.assertEqual(probed, [])
+        self.run_goal(pool="claude", mode="spend", by="+6h", isatty=False, owner_said="use it", states_fn=stub)
+        self.assertEqual(probed, [False])
+
+    def test_ctrl_c_at_the_prompt_is_a_no(self):
+        def interrupt(_):
+            raise KeyboardInterrupt
+        code, out = self.run_goal(pool="claude", mode="spend", by="+6h", isatty=True, ask=interrupt)
+        self.assertEqual((code, out.strip()), (1, "goal: not changed"))
+        self.assertFalse(goals_mod.goals_path().exists())
+
     def test_goal_command_end_to_end(self):
         out = io.StringIO()
         offline = mock.patch.object(cli, "pool_states", lambda picks, fresh=False: {})  # never the live probes

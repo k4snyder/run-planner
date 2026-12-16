@@ -164,7 +164,7 @@ runplan plan "step 1" "step 2"        # Markdown (or --json) run plan with exact
 runplan route "audit the auth diff"   # route a single task
 runplan budget grok 60                # set manual percent left (0-100) for a non-probed pool
 runplan goal                          # each pool's goal: save (default) or spend by a deadline
-runplan goal claude spend --by 22:00  # the owner's sprint: use the pool up by 22:00 (--by reset, +6h, +1h30m, ISO; --to 90)
+runplan goal claude spend --by 22:00  # the owner's sprint: use the pool up by 22:00 (--by reset, +6h, +1h30m, +90min, +2 days, ISO; --to 90)
 runplan goal claude save              # back to keeping the reserve
 runplan picks                         # print path to picks.ini (--show prints its contents)
 runplan doctor                        # check CLI, PATH, skills, picks, and live probes
