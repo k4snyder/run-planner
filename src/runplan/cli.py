@@ -65,6 +65,11 @@ def usage_lines(picks, states):
     return lines
 
 
+def deadline_text(ts, now):
+    """'00:00, in 3h 49m': the deadline and how far off it is, so a time read as tomorrow is plain to see."""
+    return f"{local_when(ts, now)}, in {fmt_duration(ts - now)}"
+
+
 def goal_lines(picks, active, now, only=None):
     """One line per pool: its spend goal, or save with the reserve it keeps."""
     out = []
@@ -74,8 +79,7 @@ def goal_lines(picks, active, now, only=None):
         g = active.get(name)
         if g:
             said = f' · owner said: "{g["owner_said"]}"' if g.get("owner_said") else ""
-            out.append(f"- {name}: spend to {g['to']:g}% used by {local_when(g['by_ts'], now)} "
-                       f"(in {fmt_duration(g['by_ts'] - now)}){said}")
+            out.append(f"- {name}: spend to {g['to']:g}% used by {deadline_text(g['by_ts'], now)}{said}")
         elif p.get("probe") == "unlimited":
             out.append(f"- {name}: unlimited, no goal needed")
         else:
@@ -177,7 +181,8 @@ def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=None):
         deadlines[n] = ts
     if not deadlines:
         raise SystemExit("goal: no pool to set a goal on")
-    what = ", ".join(f"{n} to {a.to:g}% used by {local_when(ts, now)}" + (f" [{notes[n]}]" if n in notes else "")
+    # The owner sees how far off each deadline is before agreeing: '12pm' said at 20:00 is tomorrow's noon.
+    what = "; ".join(f"{n} to {a.to:g}% used by {deadline_text(ts, now)}" + (f" [{notes[n]}]" if n in notes else "")
                      for n, ts in deadlines.items())
     if not owner_agrees(a.owner_said, f"Declare a spend goal ({what})", isatty=isatty, ask=ask):
         print("goal: not changed")
@@ -187,8 +192,7 @@ def run_goal(a, picks, now=None, isatty=None, ask=None, states_fn=None):
     except ValueError as e:
         raise SystemExit(f"goal: {e}")
     for n, ts in deadlines.items():
-        print(f"{n}: spend to {a.to:g}% used by {local_when(ts, now)} (in {fmt_duration(ts - now)})"
-              + (f"; {notes[n]}" if n in notes else ""))
+        print(f"{n}: spend to {a.to:g}% used by {deadline_text(ts, now)}" + (f"; {notes[n]}" if n in notes else ""))
     print("The goal ends at its deadline. `runplan goal <pool> save` ends it sooner; `runplan usage` shows the pace against it.")
     return 0
 
@@ -289,7 +293,9 @@ def main(argv=None):
                        help="show or declare a pool's goal: save (default) or spend by a deadline")
     g.add_argument("pool", nargs="?", help="a pool, a comma list, or all (omit to list every pool's goal)")
     g.add_argument("mode", nargs="?", choices=("spend", "save"), help="spend: use it up by --by; save: back to the reserve")
-    g.add_argument("--by", help="spend deadline: HH:MM, +6h, +1h30m, +90min, +2 days, an ISO time, or reset (default: the pool's reset)")
+    g.add_argument("--by", help="spend deadline: HH:MM (24-hour), 11:30pm, 12am, noon or midnight, each the next one; "
+                                "+6h, +1h30m, +90min, +2 days; a date-time 'YYYY-MM-DD HH:MM' (local) or an ISO time; "
+                                "or reset (default: the pool's reset)")
     g.add_argument("--to", type=float, default=100.0, help="percent used to reach (default 100)")
     g.add_argument("--owner-said", default="", help="the owner's words asking for the spend goal (required without a terminal)")
     pk = sub.add_parser("picks", parents=[common], help="show the path to picks.ini (creating it if missing)")

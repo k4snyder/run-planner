@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires python3 >= 3.9 and the runplan CLI (install via git clone https://github.com/k4snyder/run-planner.git ~/.local/share/run-planner && ~/.local/share/run-planner/bin/runplan install).
 metadata:
   author: k4snyder
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # run-planner
@@ -61,6 +61,7 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
 | "set the budget for <pool> to 60%" (a pool with no probe) | `runplan budget <pool> 60` |
 | "what are my usage goals?" | `runplan goal` |
 | "use it all before the reset" / "I want to hit 100% tonight" | `runplan goal <pool> spend --by <HH:MM or reset> --owner-said "<their words>"` |
+| "use it up by 12 pm tonight" (a time that reads two ways) | say your reading back ("midnight, 00:00?") or ask; once confirmed, `runplan goal <pool> spend --by 00:00 --owner-said "<their words>"` |
 | "go back to saving" / "the sprint is over" | `runplan goal <pool> save` |
 | "prefer sol over astra" / "tune my picks" / "add ollama" | `runplan picks --show`, then propose edit to `picks.ini` |
 | tiny rename / one-file edit / quick lookup | skip `runplan`, do it inline |
@@ -86,6 +87,13 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    When a window resets soon with a lot left and no goal is declared, ask which they want.
    **Never declare a spend goal on your own judgment**: only when the user asks, passing their
    words with `--owner-said`. It ends at its deadline; `runplan goal <pool> save` ends it sooner.
+   `--by` takes `HH:MM` (24-hour), `11:30pm`, `12am`, `noon` or `midnight` (each the next one),
+   `+6h`, a local date-time `"YYYY-MM-DD HH:MM"`, an ISO time, or `reset`. When the owner's time
+   reads two ways, such as "12 pm tonight" (noon, or midnight?), state your reading back or ask
+   before declaring, and pass an explicit `HH:MM` (`--by 00:00`) rather than their words. With
+   `--owner-said` the `in 3h 49m` line is printed after the goal is saved; check it against what
+   they meant (a time past today is tomorrow's). If it is not what they meant, run the command
+   again with the right `--by` (it replaces the goal) or `runplan goal <pool> save`, and tell them.
 5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
    customize it (`runplan picks`). If the Grok probe fails, show its own error in one line
    rather than guessing the cause: it may be an old `grok` (then the error says to update),
