@@ -4,6 +4,7 @@ import datetime as dt
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -415,6 +416,24 @@ class Parsers(unittest.TestCase):
         self.assertIn("usage check failed", st["claude"]["warn"])
         r = router.route("bulk", picks, st)
         self.assertEqual((r["model"], r["why"]), ("opus", "usage unknown"))
+
+    def test_claude_probe_runs_quietly(self):
+        seen = []
+        def run(argv, **kw):
+            seen.append((argv, kw))
+            answer = {"type": "result", "result": (FIX / "claude_usage.txt").read_text(encoding="utf-8")}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
+        with mock.patch.object(probes.shutil, "which", lambda b, *a, **k: "/bin/claude" if b == "claude" else None), \
+                mock.patch.object(probes.subprocess, "run", run):
+            self.assertEqual(probes.probe_claude()["windows"], {"all models": 79.0, "Fable": 92.0})
+        [(argv, kw)] = seen
+        # No saved session, none of the user's MCP servers, none of their hooks.
+        self.assertEqual(argv, ["/bin/claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence",
+                                "--strict-mcp-config", "--settings", '{"disableAllHooks":true}'])
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"disableAllHooks": True})
+        self.assertIs(kw["stdin"], subprocess.DEVNULL)
+        cmd = shlex.join(["claude"] + argv[1:])
+        self.assertIn(cmd, (ROOT / "docs" / "COMPATIBILITY.md").read_text(encoding="utf-8"))
 
     def test_agy_takes_tightest_bucket_and_preserves_both_windows(self):
         r = probes.parse_agy_usage(json.loads((FIX / "agy_usage.json").read_text()))

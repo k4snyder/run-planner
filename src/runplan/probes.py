@@ -115,8 +115,13 @@ def parse_claude_usage(text):
 
 def probe_claude():
     exe = shutil.which("claude") or "claude"
-    out = subprocess.run([exe, "-p", "/usage", "--output-format", "json"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+    # /usage spends no tokens, but `claude -p` sets up a whole session around it. For a reading:
+    # --no-session-persistence: no transcript is saved, so probes do not pile up resumable sessions.
+    # --strict-mcp-config (with no --mcp-config): none of the user's MCP servers or connectors start.
+    # disableAllHooks: none of the user's, project's or plugins' hooks run.
+    argv = [exe, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+            "--settings", '{"disableAllHooks":true}']
+    out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                          timeout=60, stdin=subprocess.DEVNULL)
     if out.returncode != 0:
         raise RuntimeError(f"claude /usage exited {out.returncode}")
