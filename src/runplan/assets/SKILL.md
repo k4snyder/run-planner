@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires python3 >= 3.9 and the runplan CLI (install via git clone https://github.com/k4snyder/run-planner.git ~/.local/share/run-planner && ~/.local/share/run-planner/bin/runplan install).
 metadata:
   author: k4snyder
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # run-planner
@@ -44,7 +44,7 @@ runplan plan "map the codebase" "design the database schema" \
     "implement the feature" "audit the diff"
 runplan usage                         # pools, 5h vs weekly resets, burn rate
 runplan route "audit the auth diff"   # single-step routing check
-runplan budget grok 60                # set manual percent left for a non-probed pool
+runplan budget mypool 60              # set manual percent left for a non-probed pool
 runplan goal                          # each pool's goal: save (default) or spend by a deadline
 runplan picks --show                  # inspect ~/.config/run-planner/picks.ini
 runplan doctor                        # check CLI, PATH, skills, picks, and probes
@@ -58,7 +58,7 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
 | "how are my limits / pools / usage looking?" | `runplan usage --fresh` |
 | "split this across models" / "plan a run" / brief feature request | `runplan plan "<step 1>" "<step 2>" ...` |
 | "what model would take this one task?" | `runplan route "<task>"` |
-| "set grok budget to 60%" | `runplan budget grok 60` |
+| "set the budget for <pool> to 60%" (a pool with no probe) | `runplan budget <pool> 60` |
 | "what are my usage goals?" | `runplan goal` |
 | "use it all before the reset" / "I want to hit 100% tonight" | `runplan goal <pool> spend --by <HH:MM or reset> --owner-said "<their words>"` |
 | "go back to saving" / "the sprint is over" | `runplan goal <pool> save` |
@@ -87,8 +87,8 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    **Never declare a spend goal on your own judgment**: only when the user asks, passing their
    words with `--owner-said`. It ends at its deadline; `runplan goal <pool> save` ends it sooner.
 5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
-   customize it (`runplan picks`). Mention Grok's missing manual budget in one line only
-   when relevant (`runplan budget grok <percent>`).
+   customize it (`runplan picks`). If the Grok probe fails (an old `grok`), mention in one line
+   that `grok update` or a manual budget (`runplan budget grok <percent>`) fixes it.
 
 ## 4. Remember preferences & tune picks for the user's work
 
@@ -106,7 +106,7 @@ fit their work (always propose edits and get the user's approval before writing)
   `opencode` as a backup"*): propose and apply edits to `~/.config/run-planner/picks.ini`
   (find its path with `runplan picks`). Any headless CLI works via `[model.<name>]` +
   `[pool.<name>]` with `type = subscription | api | credits | local` and
-  `probe = claude | agy | codex | manual | unlimited`, and every CLI (`claude`, `agy`,
+  `probe = claude | agy | codex | grok | manual | unlimited`, and every CLI (`claude`, `agy`,
   `codex`, `grok`) picks up the change automatically on the next run.
 - **Recurring step flows, execution runners, or workspace rules** (e.g., *"for new work
   here, always ingest -> draft -> audit"*, *"dispatch separate-model steps in pane runners

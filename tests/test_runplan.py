@@ -27,7 +27,7 @@ EXAMPLE = ASSETS_DIR / "picks.example.ini"
 NOW_TS = 1796750000.0  # 2026-12-08 ~12:00 UTC, well before fixture reset timestamps
 
 
-def fake_probes(claude=None, agy=None, codex=None):
+def fake_probes(claude=None, agy=None, codex=None, grok=None):
     """Probes fed from fixtures; pass an Exception to make one fail."""
     def mk(value, parse, fixture, loader):
         def probe():
@@ -39,7 +39,15 @@ def fake_probes(claude=None, agy=None, codex=None):
         "claude": mk(claude, probes.parse_claude_usage, "claude_usage.txt", lambda p: p.read_text(encoding="utf-8")),
         "agy": mk(agy, probes.parse_agy_usage, "agy_usage.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
         "codex": mk(codex, probes.parse_codex_limits, "codex_limits.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
+        "grok": mk(grok, probes.parse_grok_billing, "grok_billing.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
     }
+
+
+def manual_grok(picks):
+    """The example picks with grok back on a manual budget, as before it had a probe."""
+    pools = {n: dict(v) for n, v in picks["pools"].items()}
+    pools["grok"]["probe"] = "manual"
+    return dict(picks, pools=pools)
 
 
 def states(picks, budgets=None, installed=None, history=None, now_ts=NOW_TS, goals=None, **kw):
@@ -55,6 +63,76 @@ def spend(hours=5.0, to=100.0):
     """A spend goal ending `hours` from the fixed test clock."""
     by = NOW_TS + hours * 3600
     return {"mode": "spend", "to": to, "by": goals_mod.iso_utc(by), "by_ts": by, "set": "", "owner_said": ""}
+
+
+class GrokBilling(unittest.TestCase):
+    def billing(self, **cfg):
+        base = json.loads((FIX / "grok_billing.json").read_text(encoding="utf-8"))
+        base["config"].update(cfg)
+        return probes.parse_grok_billing(base)
+
+    def test_weekly_percent_used_and_reset(self):
+        r = self.billing()
+        self.assertEqual(r["windows"], {"weekly": 84.0})
+        self.assertEqual(r["details"]["weekly"][0]["reset"], "2026-12-10T15:36:08.000000+00:00")
+        self.assertEqual(goals_mod.parse_reset(r["details"]["weekly"][0]["reset"], NOW_TS),
+                         dt.datetime(2026, 12, 10, 15, 36, 8, tzinfo=dt.timezone.utc).timestamp())
+
+    def test_the_example_pool_is_probed(self):
+        st = states(picks_mod.load_picks(EXAMPLE))
+        self.assertEqual(st["grok"]["left"], 84.0)
+        self.assertEqual(st["grok"]["source"], "grok")
+
+    def test_other_periods_and_the_on_demand_fallback(self):
+        self.assertEqual(self.billing(currentPeriod={"type": "USAGE_PERIOD_TYPE_MONTHLY", "end": ""})["windows"],
+                         {"monthly": 84.0})
+        self.assertEqual(self.billing(currentPeriod={"type": "USAGE_PERIOD_TYPE_FORTNIGHT"})["windows"],
+                         {"fortnight": 84.0})
+        r = self.billing(creditUsagePercent=None, onDemandCap={"val": 200}, onDemandUsed={"val": 50})
+        self.assertEqual(r["windows"], {"weekly": 75.0})
+        self.assertEqual(self.billing(creditUsagePercent=130.0)["windows"], {"weekly": 0.0})
+
+    def test_no_percent_is_unknown_not_full(self):
+        for bad in (dict(creditUsagePercent=None), dict(creditUsagePercent=float("nan")),
+                    dict(creditUsagePercent="16"), dict(creditUsagePercent=True)):
+            with self.assertRaises(ValueError, msg=bad):
+                self.billing(**bad)
+        for bad in (None, {}, {"config": None}, []):
+            with self.assertRaises(ValueError):
+                probes.parse_grok_billing(bad)
+        st = states(picks_mod.load_picks(EXAMPLE), grok=ValueError("grok billing gave no usage percent"))
+        self.assertIsNone(st["grok"]["left"])
+        self.assertIn("failed", st["grok"]["warn"])
+
+    def test_probe_asks_for_billing_and_reads_errors(self):
+        seen = []
+        def fake(argv, msgs, want_id, timeout, what):
+            seen.append((argv[1:], [m["method"] for m in msgs], want_id))
+            return {"id": 2, "result": json.loads((FIX / "grok_billing.json").read_text(encoding="utf-8"))}
+        with mock.patch.object(probes, "_jsonrpc_stdio", fake):
+            self.assertEqual(probes.probe_grok()["windows"], {"weekly": 84.0})
+        self.assertEqual(seen, [(["agent", "stdio"], ["initialize", "_x.ai/billing"], 2)])
+        for err, text in (({"code": -32601, "message": "Method not found"}, "update grok"),
+                          ({"code": -32000, "message": "not signed in"}, "not signed in")):
+            with mock.patch.object(probes, "_jsonrpc_stdio", lambda *a, **k: {"id": 2, "error": err}):
+                with self.assertRaisesRegex(RuntimeError, text):
+                    probes.probe_grok()
+
+    def test_stdio_rpc_returns_the_wanted_reply(self):
+        server = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m: continue\n"
+            "    print('not json', flush=True)\n"
+            "    print(json.dumps({'id': m['id'], 'result': {'echo': m['method']}}), flush=True)\n"
+        )
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"}, {"jsonrpc": "2.0", "method": "note"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ask"}]
+        reply = probes._jsonrpc_stdio([sys.executable, "-c", server], msgs, 2, 20, "fake server")
+        self.assertEqual(reply["result"], {"echo": "ask"})
+        with self.assertRaisesRegex(TimeoutError, "silent server gave no answer"):
+            probes._jsonrpc_stdio([sys.executable, "-c", "import sys; sys.stdin.read()"], msgs[:1], 1, 1, "silent server")
 
 
 class CodexWindows(unittest.TestCase):
@@ -252,19 +330,21 @@ class Routing(unittest.TestCase):
         self.assertEqual(st["claude"]["left"], 90.0)
 
     def test_manual_budget(self):
-        st = states(self.picks, budgets={"grok": {"left": "10", "set_on": "2026-12-08"}})
+        manual = manual_grok(self.picks)
+        st = states(manual, budgets={"grok": {"left": "10", "set_on": "2026-12-08"}})
         self.assertEqual(st["grok"]["left"], 10.0)
-        picks = dict(self.picks, roles={"x": ["grok", "opus"]})
+        picks = dict(manual, roles={"x": ["grok", "opus"]})
         self.assertEqual(router.route("x", picks, st)["model"], "opus")
 
     def test_stale_budget_warns(self):
-        st = states(self.picks, budgets={"grok": {"left": "80", "set_on": "2026-11-01"}})
+        st = states(manual_grok(self.picks), budgets={"grok": {"left": "80", "set_on": "2026-11-01"}})
         self.assertIn("days old", st["grok"]["warn"])
 
     def test_no_budget_is_unknown_but_allowed(self):
-        st = states(self.picks)
+        manual = manual_grok(self.picks)
+        st = states(manual)
         self.assertIsNone(st["grok"]["left"])
-        picks = dict(self.picks, roles={"x": ["grok"]})
+        picks = dict(manual, roles={"x": ["grok"]})
         r = router.route("x", picks, st)
         self.assertEqual((r["model"], r["why"]), ("grok", "usage unknown"))
 

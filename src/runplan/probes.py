@@ -174,16 +174,9 @@ def parse_codex_limits(result):
     return {"windows": windows, "details": details, "credits": credits, "note": note}
 
 
-def probe_codex(timeout=20):
-    """Ask `codex app-server` (JSON-RPC over stdio) for account/rateLimits/read (cross-platform)."""
-    msgs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"clientInfo": {"name": "runplan", "version": "0.2"}}},
-        {"jsonrpc": "2.0", "method": "initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"},
-    ]
-    exe = shutil.which("codex") or "codex"
-    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def _jsonrpc_stdio(argv, msgs, want_id, timeout, what):
+    """Write JSON-RPC lines to a CLI's stdio server and return the reply whose id is want_id (cross-platform)."""
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
     q = queue.Queue()
 
@@ -191,7 +184,7 @@ def probe_codex(timeout=20):
         try:
             for line in p.stdout:
                 q.put(line)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             q.put(None)
@@ -215,11 +208,9 @@ def probe_codex(timeout=20):
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if msg.get("id") == 2:
-                if "error" in msg:
-                    raise RuntimeError(msg["error"].get("message", "codex error"))
-                return parse_codex_limits(msg["result"])
-        raise TimeoutError("codex app-server gave no rate limits")
+            if isinstance(msg, dict) and msg.get("id") == want_id:
+                return msg
+        raise TimeoutError(f"{what} gave no answer")
     finally:
         for stream in (p.stdin, p.stdout):
             try:
@@ -231,7 +222,75 @@ def probe_codex(timeout=20):
         p.wait()
 
 
-PROBES = {"claude": probe_claude, "agy": probe_agy, "codex": probe_codex}
+def probe_codex(timeout=20):
+    """Ask `codex app-server` (JSON-RPC over stdio) for account/rateLimits/read (cross-platform)."""
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"clientInfo": {"name": "runplan", "version": "0.2"}}},
+        {"jsonrpc": "2.0", "method": "initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"},
+    ]
+    exe = shutil.which("codex") or "codex"
+    msg = _jsonrpc_stdio([exe, "app-server"], msgs, 2, timeout, "codex app-server")
+    if "error" in msg:
+        raise RuntimeError(msg["error"].get("message", "codex error"))
+    return parse_codex_limits(msg["result"])
+
+
+_GROK_PERIODS = {"USAGE_PERIOD_TYPE_WEEKLY": "weekly", "USAGE_PERIOD_TYPE_MONTHLY": "monthly",
+                 "USAGE_PERIOD_TYPE_DAILY": "daily"}
+
+
+def _num(v):
+    """A finite number, also from Grok's {"val": n} wrappers; otherwise None."""
+    if isinstance(v, dict):
+        v = v.get("val")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return float(v)
+
+
+def parse_grok_billing(result):
+    """Grok Build's `_x.ai/billing` answer: percent of the plan's period used, the period and its end.
+    No percentage (and no on-demand cap to divide by) is unknown usage, never 100% left."""
+    cfg = (result or {}).get("config") if isinstance(result, dict) else None
+    if not isinstance(cfg, dict):
+        raise ValueError("grok billing has no config")
+    used = _num(cfg.get("creditUsagePercent"))
+    if used is None:
+        cap, spent = _num(cfg.get("onDemandCap")), _num(cfg.get("onDemandUsed"))
+        if cap and cap > 0 and spent is not None:
+            used = spent / cap * 100.0
+    if used is None:
+        raise ValueError("grok billing gave no usage percent")
+    period = cfg.get("currentPeriod") if isinstance(cfg.get("currentPeriod"), dict) else {}
+    ptype = str(period.get("type") or "")
+    label = _GROK_PERIODS.get(ptype) or (ptype.replace("USAGE_PERIOD_TYPE_", "").lower() or "plan")
+    reset = period.get("end") or cfg.get("billingPeriodEnd") or ""
+    left = round(min(100.0, max(0.0, 100.0 - used)), 1)
+    return {"windows": {label: left}, "details": {label: [{"label": label, "left": left, "reset": reset}]},
+            "credits": None, "note": ""}
+
+
+def probe_grok(timeout=20):
+    """Ask Grok Build's agent server (`grok agent stdio`, ACP JSON-RPC) for `_x.ai/billing`. No prompt is sent,
+    so it spends no tokens. Grok Build's own `grok usage` needs its daemon route; this works on either route."""
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": 1, "clientCapabilities": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "_x.ai/billing", "params": {}},
+    ]
+    exe = shutil.which("grok") or "grok"
+    msg = _jsonrpc_stdio([exe, "agent", "stdio"], msgs, 2, timeout, "grok agent stdio")
+    err = msg.get("error")
+    if isinstance(err, dict):
+        if err.get("code") == -32601:
+            raise RuntimeError("this grok has no billing method; update grok or set a manual budget")
+        raise RuntimeError(err.get("message", "grok error"))
+    return parse_grok_billing(msg.get("result"))
+
+
+PROBES = {"claude": probe_claude, "agy": probe_agy, "codex": probe_codex, "grok": probe_grok}
 
 
 # ---------------------------------------------------------------- history / pace

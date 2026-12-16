@@ -20,7 +20,7 @@ DOC = """runplan: resource-grounded CLI & Agent Skill for planning multi-model r
   runplan usage                      pools, 5h vs weekly resets, and burn rate
   runplan plan "step 1" "step 2"     run plan with routed commands (or --file steps.txt)
   runplan route "audit the diff"     which model would run one task
-  runplan budget grok 60             set a manual budget (percent left)
+  runplan budget mypool 60           set a manual budget (percent left)
   runplan goal                       each pool's goal: save (default) or spend by a deadline
   runplan goal claude spend --by 22:00   the owner's sprint: use the pool up by then
   runplan picks                      print your picks.ini path (--show to view)
