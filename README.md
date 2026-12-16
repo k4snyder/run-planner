@@ -193,3 +193,7 @@ python3 -m unittest discover -s tests -v
 <p align="center">
   <sub>MIT License · Built by <a href="https://github.com/k4snyder">@k4snyder</a></sub>
 </p>
+
+## Releases
+
+To release, bump `version` in `pyproject.toml` (and the matching version strings) in a pull request. Once it is merged and the tests pass on `main`, the Release workflow tags that commit `vX.Y.Z` and publishes a release listing the pull requests since the last one. Commits that keep the version release nothing.
