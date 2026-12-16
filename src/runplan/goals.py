@@ -108,22 +108,49 @@ def _hour(text, ampm):
     return hour + 12 if ampm == "pm" else hour
 
 
+_AMPM_RX = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?", re.I)  # 9am, 11:30 pm, 12 a.m.
+_NAMED = {"midnight": (0, 0), "noon": (12, 0)}
+# Every refusal lists these, so whoever typed the deadline sees what would have worked.
+_BY_TIMES = ("HH:MM (24-hour), 11:30pm, 12am, noon or midnight (the next one), +6h or +1h30m, "
+             "a date-time 'YYYY-MM-DD HH:MM' (local) or an ISO time")
+_BY_FORMS = _BY_TIMES + ", or reset"
+
+
+def _next_clock(hour, minute, now):
+    """The next local hour:minute after now: today's while it is still ahead, otherwise tomorrow's."""
+    cand = dt.datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if cand.timestamp() <= now:
+        cand += dt.timedelta(days=1)
+    return cand.timestamp()
+
+
 def parse_by(s, now, reset_ts=None):
-    """A deadline from 'HH:MM' (the next one), '+6h', an ISO time, or 'reset'. Raises ValueError with the reason."""
+    """A deadline as epoch seconds. Raises ValueError with the reason.
+
+    Takes 'HH:MM' (24-hour), '11:30pm', '12 a.m.', 'noon' or 'midnight' (each the next one), '+6h',
+    a date-time such as '2026-12-16 00:00' or an ISO time (local unless it names a zone), or 'reset'.
+    """
     s = (s or "").strip()
-    if s.lower() == "reset":
+    low = s.lower()
+    if low == "reset":
         if not reset_ts:
-            raise ValueError("no reset time is known for this pool; pass --by HH:MM, +6h or an ISO time")
+            raise ValueError(f"no reset time is known for this pool; pass --by {_BY_TIMES}")
         return float(reset_ts)
+    if low in _NAMED:
+        return _next_clock(*_NAMED[low], now)
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
     if m:
         hh, mm = int(m.group(1)), int(m.group(2))
         if not (0 <= hh <= 23 and 0 <= mm <= 59):
-            raise ValueError(f"bad --by {s!r}; use HH:MM (00:00-23:59), +6h, an ISO time or reset")
-        cand = dt.datetime.fromtimestamp(now).replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if cand.timestamp() <= now:
-            cand += dt.timedelta(days=1)
-        return cand.timestamp()
+            raise ValueError(f"bad --by {s!r}: a 24-hour time runs 00:00-23:59; use {_BY_FORMS}")
+        return _next_clock(hh, mm, now)
+    m = _AMPM_RX.fullmatch(s)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2) or 0)
+        if not (1 <= hh <= 12 and 0 <= mm <= 59):
+            raise ValueError(f"bad --by {s!r}: with am or pm the hour is 1-12 and the minutes 00-59 "
+                             f"(12am is midnight, 12pm is noon); use {_BY_FORMS}")
+        return _next_clock(_hour(hh, m.group(3).lower() + "m"), mm, now)
     if _REL_RX.match(s):
         secs = _duration(s)
         if secs <= 0:
@@ -133,7 +160,7 @@ def parse_by(s, now, reset_ts=None):
         return now + secs
     ts = parse_iso(s)
     if ts is None:
-        raise ValueError(f"bad --by {s!r}; use HH:MM, +6h, an ISO time or reset")
+        raise ValueError(f"bad --by {s!r}; use {_BY_FORMS}")
     if ts - now > MAX_AHEAD_S:
         raise ValueError(_TOO_FAR.format(s))
     return ts

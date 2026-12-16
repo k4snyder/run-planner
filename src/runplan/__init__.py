@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.1"
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 

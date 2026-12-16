@@ -77,7 +77,7 @@ Need project-local skills instead of user-level? Run `runplan install --project`
 - **Plain INI preferences** (`~/.config/run-planner/picks.ini`) — ranked models per role, resource types (`subscription`, `api`, `credits`, `local`), weights, reserves, and any extra headless CLI (`ollama`, `aider`, `opencode`, etc.).
 - **Parallel zero-cost live probes** — reads 5-hour vs weekly windows, reset times, and credit balances across installed CLIs without spending tokens (skips anything not on `PATH`).
 - **Passive burn-rate pacing** — logs lightweight local snapshots (no daemon, no DB) to estimate `%/hr` or `credits/hr` and time-to-reserve. When the last hour burned at least twice as fast as the long-run rate, both are shown (`burn ~14.4 %/hr in the last 50m (~2.4 %/hr over 5h)`) and the ETA uses the recent one.
-- **Usage goals: save or spend** — every pool saves by default (keep the reserve). Before quota expires, the owner can declare a sprint: `runplan goal claude spend --by 22:00` means use this pool up by then. Routing then keeps `100 - to` in hand instead of the reserve (never more than the reserve), and the usage line compares the burn with the rate the goal needs: `on pace`, `reaches it ~2h early`, or `~40% unused at the deadline`. A spend goal ends at its deadline, and a deadline past the pool's next reset ends at the reset.
+- **Usage goals: save or spend** — every pool saves by default (keep the reserve). Before quota expires, the owner can declare a sprint: `runplan goal claude spend --by 22:00` means use this pool up by then. Routing then keeps `100 - to` in hand instead of the reserve (never more than the reserve), and the usage line compares the burn with the rate the goal needs: `on pace`, `reaches it ~2h early`, or `~40% unused at the deadline`. A spend goal ends at its deadline, and a deadline past the pool's next reset ends at the reset. `--by` takes a clock time, the next one: `22:00`, `11:30pm`, `12am`, `noon` or `midnight`; a duration such as `+6h` or `+1h30m`; a date-time, `"2026-12-16 00:00"` or `2026-12-16T00:00` (local time unless it ends in a zone such as `Z` or `+01:00`); or `reset`. Anything else is refused with that list. The question before a goal is saved says how far off the deadline is (`by 00:00, in 3h 49m`), so a time read as tomorrow shows before anyone agrees.
 - **Deterministic CLI + conversational skill** — `runplan` checks headroom and routes each step; your main agent proposes the split, flags when another model isn't needed, and waits for your go (directly or via pane runners like `tmux` or `herdr`).
 
 ```mermaid
@@ -164,7 +164,8 @@ runplan plan "step 1" "step 2"        # Markdown (or --json) run plan with exact
 runplan route "audit the auth diff"   # route a single task
 runplan budget grok 60                # set manual percent left (0-100) for a non-probed pool
 runplan goal                          # each pool's goal: save (default) or spend by a deadline
-runplan goal claude spend --by 22:00  # the owner's sprint: use the pool up by 22:00 (--by reset, +6h, +1h30m, +90min, +2 days, ISO; --to 90)
+runplan goal claude spend --by 22:00  # the owner's sprint: use the pool up by the next 22:00 (--to 90 leaves 10%)
+runplan goal claude spend --by 12am   # also 11:30pm, noon, midnight, +6h, +1h30m, +90min, +2 days, reset, "2026-12-16 00:00", ISO
 runplan goal claude save              # back to keeping the reserve
 runplan picks                         # print path to picks.ini (--show prints its contents)
 runplan doctor                        # check CLI, PATH, skills, picks, and live probes
