@@ -123,8 +123,12 @@ def probe_claude():
             "--settings", '{"disableAllHooks":true}']
     out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                          timeout=60, stdin=subprocess.DEVNULL)
-    if out.returncode != 0:
-        raise RuntimeError(f"claude /usage exited {out.returncode}")
+    if out.returncode != 0:  # say why: claude's own error line, e.g. an older claude stopping at a flag above
+        why = _why_it_stopped([s.strip()[:200] for s in (out.stderr or "").splitlines() if s.strip()])
+        msg = f"claude /usage exited {out.returncode}" + (f": {why}" if why else "")
+        if re.search(r"unknown option|unrecognized option", why, re.I):
+            msg += "; update Claude Code (`claude update`) or set a manual budget"
+        raise RuntimeError(msg)
     return parse_claude_usage(json.loads(out.stdout).get("result") or "")
 
 
