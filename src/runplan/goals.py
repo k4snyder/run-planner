@@ -121,6 +121,9 @@ def _next_clock(hour, minute, now):
     local = dt.datetime.fromtimestamp(now)
     cand = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if cand <= local:  # wall clock: a time skipped by today's DST change has passed too
+        again = cand.replace(fold=1).timestamp()  # an hour the clocks repeat shows it a second time
+        if again > now and dt.datetime.fromtimestamp(again) == cand:
+            return again
         cand += dt.timedelta(days=1)
     return cand.timestamp()
 

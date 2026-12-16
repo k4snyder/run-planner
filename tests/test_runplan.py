@@ -982,8 +982,8 @@ class Goals(unittest.TestCase):
         self.assertEqual(goals_mod.parse_by("11:30pm", local_at(23, 29)), local_at(23, 30))
         self.assertEqual(goals_mod.parse_by("11:30pm", local_at(23, 31)), local_at(23, 30, days=1))
 
-    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset is POSIX-only")
-    def test_a_time_in_the_skipped_dst_hour_is_tomorrows_once_that_hour_has_passed(self):
+    def _in_new_york(self):
+        """Run the rest of this test in America/New_York (POSIX only); the old zone comes back afterwards."""
         old_tz = os.environ.get("TZ")
 
         def restore_tz():
@@ -998,6 +998,10 @@ class Goals(unittest.TestCase):
         if time.tzname != ("EST", "EDT"):
             self.skipTest("no America/New_York zone data")
 
+    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset is POSIX-only")
+    def test_a_time_in_the_skipped_dst_hour_is_tomorrows_once_that_hour_has_passed(self):
+        self._in_new_york()
+
         def utc(*when):
             return dt.datetime(*when, tzinfo=dt.timezone.utc).timestamp()
         # On 2027-03-14 the clocks jump from 02:00 EST to 03:00 EDT: 02:30 never shows on the wall.
@@ -1009,6 +1013,24 @@ class Goals(unittest.TestCase):
         before_gap = utc(2027, 3, 14, 6, 50)  # 01:50 EST: 02:30 is still ahead tonight, and lands an hour later
         for form in ("2:30am", "02:30"):
             self.assertEqual(goals_mod.parse_by(form, before_gap), utc(2027, 3, 14, 7, 30), form)  # 03:30 EDT
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset is POSIX-only")
+    def test_a_time_in_the_repeated_dst_hour_is_its_next_reading_on_the_wall(self):
+        self._in_new_york()
+
+        def utc(*when):
+            return dt.datetime(*when, tzinfo=dt.timezone.utc).timestamp()
+        # On 2027-11-07 the clocks fall back from 02:00 EDT to 01:00 EST: 01:00 to 01:59 shows twice.
+        first_pass = utc(2027, 11, 7, 5, 29)  # 01:29 EDT
+        for form in ("1:15am", "01:15"):  # passed once, but the wall shows it again in 46 minutes
+            self.assertEqual(goals_mod.parse_by(form, first_pass), utc(2027, 11, 7, 6, 15), form)  # 01:15 EST
+        for form in ("1:45am", "01:45"):  # still ahead: its first reading
+            self.assertEqual(goals_mod.parse_by(form, first_pass), utc(2027, 11, 7, 5, 45), form)  # 01:45 EDT
+        second_pass = utc(2027, 11, 7, 6, 29)  # 01:29 EST: 01:15 has now shown twice
+        for form in ("1:15am", "01:15"):
+            self.assertEqual(goals_mod.parse_by(form, second_pass), utc(2027, 11, 8, 6, 15), form)  # Mon 01:15 EST
+        for form in ("1:45am", "01:45"):
+            self.assertEqual(goals_mod.parse_by(form, second_pass), utc(2027, 11, 7, 6, 45), form)  # 01:45 EST
 
     def test_anything_else_is_refused_with_the_forms_that_work(self):
         for bad in ("13pm", "0am", "12:60pm", "24:00", "tonight", "12 noon pm", "00:30am", "9:5pm", "12",
