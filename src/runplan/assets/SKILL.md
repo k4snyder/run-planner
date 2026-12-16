@@ -44,7 +44,7 @@ runplan plan "map the codebase" "design the database schema" \
     "implement the feature" "audit the diff"
 runplan usage                         # pools, 5h vs weekly resets, burn rate
 runplan route "audit the auth diff"   # single-step routing check
-runplan budget grok 60                # set manual percent left for a non-probed pool
+runplan budget mypool 60              # set manual percent left for a non-probed pool
 runplan goal                          # each pool's goal: save (default) or spend by a deadline
 runplan picks --show                  # inspect ~/.config/run-planner/picks.ini
 runplan doctor                        # check CLI, PATH, skills, picks, and probes
@@ -58,7 +58,7 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
 | "how are my limits / pools / usage looking?" | `runplan usage --fresh` |
 | "split this across models" / "plan a run" / brief feature request | `runplan plan "<step 1>" "<step 2>" ...` |
 | "what model would take this one task?" | `runplan route "<task>"` |
-| "set grok budget to 60%" | `runplan budget grok 60` |
+| "set the budget for <pool> to 60%" (a pool with no probe) | `runplan budget <pool> 60` |
 | "what are my usage goals?" | `runplan goal` |
 | "use it all before the reset" / "I want to hit 100% tonight" | `runplan goal <pool> spend --by <HH:MM or reset> --owner-said "<their words>"` |
 | "use it up by 12 pm tonight" (a time that reads two ways) | say your reading back ("midnight, 00:00?") or ask; once confirmed, `runplan goal <pool> spend --by 00:00 --owner-said "<their words>"` |
@@ -93,8 +93,13 @@ reads steps from a file; `--out plan.md` saves Markdown to disk.
    before declaring, and pass an explicit `HH:MM` (`--by 00:00`) rather than their words. Check
    that the `in 3h 49m` runplan prints matches what they meant: a time past today is tomorrow's.
 5. **First-run & Grok notes:** If `picks.ini` was just created, briefly mention where to
-   customize it (`runplan picks`). Mention Grok's missing manual budget in one line only
-   when relevant (`runplan budget grok <percent>`).
+   customize it (`runplan picks`). If the Grok probe fails, show its own error in one line
+   rather than guessing the cause: it may be an old `grok` (then the error says to update),
+   grok stopping at startup (its own error follows "exited without an answer"), not being
+   signed in, a team plan, or an answer without a usage percent. If the user wants a number
+   meanwhile, a manual budget (`runplan budget grok <percent>`) is the fallback.
+   A `picks.ini` created before 0.4.0 keeps `probe = manual` for Grok; to switch, set
+   `probe = grok` under `[pool.grok]`.
 
 ## 4. Remember preferences & tune picks for the user's work
 
@@ -112,7 +117,7 @@ fit their work (always propose edits and get the user's approval before writing)
   `opencode` as a backup"*): propose and apply edits to `~/.config/run-planner/picks.ini`
   (find its path with `runplan picks`). Any headless CLI works via `[model.<name>]` +
   `[pool.<name>]` with `type = subscription | api | credits | local` and
-  `probe = claude | agy | codex | manual | unlimited`, and every CLI (`claude`, `agy`,
+  `probe = claude | agy | codex | grok | manual | unlimited`, and every CLI (`claude`, `agy`,
   `codex`, `grok`) picks up the change automatically on the next run.
 - **Recurring step flows, execution runners, or workspace rules** (e.g., *"for new work
   here, always ingest -> draft -> audit"*, *"dispatch separate-model steps in pane runners

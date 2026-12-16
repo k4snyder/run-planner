@@ -162,7 +162,7 @@ agy -p 'design the database schema' --model gemini-4-neon-high --mode plan --san
 runplan usage                         # pools, resource types, 5h vs weekly resets, burn rate
 runplan plan "step 1" "step 2"        # Markdown (or --json) run plan with exact commands
 runplan route "audit the auth diff"   # route a single task
-runplan budget grok 60                # set manual percent left (0-100) for a non-probed pool
+runplan budget mypool 60              # set manual percent left (0-100) for a non-probed pool
 runplan goal                          # each pool's goal: save (default) or spend by a deadline
 runplan goal claude spend --by 22:00  # the owner's sprint: use the pool up by the next 22:00 (--to 90 leaves 10%)
 runplan goal claude spend --by 12am   # also 11:30pm, noon, midnight, +6h, +1h30m, +90min, +2 days, reset, "2026-12-16 00:00", ISO
@@ -177,8 +177,8 @@ runplan uninstall                     # remove managed skills & CLI link (--purg
 
 - **Never executes your plan:** Generated commands are read-only by default (plan modes and read-only sandboxes). You (or your agent, after approval) decide what runs and whether to add write flags.
 - **Never declares a goal for you:** a spend goal is the owner's call. In a terminal `runplan goal ... spend` asks for confirmation; an agent has to pass the owner's own words with `--owner-said`. Goals live in `~/.config/run-planner/goals.ini` and expire at their deadline, so a sprint cannot carry into the next window. Bought credits keep their floor under any goal.
-- **No telemetry, no API keys:** `runplan` sends nothing of its own. Live probes invoke your local vendor CLIs (`claude`, `agy`, `codex`) and cache only usage percentages and credit numbers locally under `~/.cache/run-planner/`.
-- **Platform notes:** Runs on macOS, Linux, and Windows (unit tests + install lifecycle are CI-tested on all three OSes across Python 3.9 & 3.13; live vendor CLI probes were verified on macOS). Grok has no headless usage command and uses a manual budget (`runplan budget grok <percent>`).
+- **No telemetry, no API keys:** `runplan` sends nothing of its own. Live probes invoke your local vendor CLIs (`claude`, `agy`, `codex`, `grok`) and cache only usage percentages and credit numbers locally under `~/.cache/run-planner/`.
+- **Platform notes:** Runs on macOS, Linux, and Windows (unit tests + install lifecycle are CI-tested on all three OSes across Python 3.9 & 3.13; live vendor CLI probes were verified on macOS). Grok's plan usage is read from `grok agent --no-leader stdio` (its `_x.ai/billing` method, no prompt sent; checked on grok 1.0.112). When that probe fails, the pool's line shows the probe's error and its usage is unknown, unless you set a manual budget (`runplan budget grok <percent>`), which is then the fallback. A `picks.ini` created before 0.4.0 keeps `probe = manual` for Grok: set `probe = grok` under `[pool.grok]` to switch (`runplan doctor` points it out).
 
 ## Development & Tests
 

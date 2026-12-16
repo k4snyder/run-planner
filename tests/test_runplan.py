@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ EXAMPLE = ASSETS_DIR / "picks.example.ini"
 NOW_TS = 1796750000.0  # 2026-12-08 ~12:00 UTC, well before fixture reset timestamps
 
 
-def fake_probes(claude=None, agy=None, codex=None):
+def fake_probes(claude=None, agy=None, codex=None, grok=None):
     """Probes fed from fixtures; pass an Exception to make one fail."""
     def mk(value, parse, fixture, loader):
         def probe():
@@ -39,7 +40,15 @@ def fake_probes(claude=None, agy=None, codex=None):
         "claude": mk(claude, probes.parse_claude_usage, "claude_usage.txt", lambda p: p.read_text(encoding="utf-8")),
         "agy": mk(agy, probes.parse_agy_usage, "agy_usage.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
         "codex": mk(codex, probes.parse_codex_limits, "codex_limits.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
+        "grok": mk(grok, probes.parse_grok_billing, "grok_billing.json", lambda p: json.loads(p.read_text(encoding="utf-8"))),
     }
+
+
+def manual_grok(picks):
+    """The example picks with grok back on a manual budget, as before it had a probe."""
+    pools = {n: dict(v) for n, v in picks["pools"].items()}
+    pools["grok"]["probe"] = "manual"
+    return dict(picks, pools=pools)
 
 
 def states(picks, budgets=None, installed=None, history=None, now_ts=NOW_TS, goals=None, **kw):
@@ -63,6 +72,281 @@ def spend(hours=5.0, to=100.0):
     return {"mode": "spend", "to": to, "by": goals_mod.iso_utc(by), "by_ts": by, "set": "", "owner_said": ""}
 
 
+def _running(pid):
+    """Whether our process pid still runs; a zombie waiting for its reaper has stopped."""
+    if os.name == "nt":  # os.kill(pid, 0) would terminate it there, so ask for its exit code instead
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:  # no such process any more
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:  # gone, or the pid now belongs to someone else
+        return False
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
+
+
+def _stop(pid):
+    """Kill a process a failing test would otherwise leave behind."""
+    try:
+        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)  # SIGTERM is TerminateProcess there
+    except OSError:
+        pass
+
+
+class GrokBilling(unittest.TestCase):
+    CYCLE_END = "2026-12-31T00:00:00Z"  # a billing cycle that ends after the weekly period
+
+    def answer(self, drop=(), **cfg):
+        base = json.loads((FIX / "grok_billing.json").read_text(encoding="utf-8"))
+        base["config"].update(cfg)
+        for key in drop:
+            del base["config"][key]
+        return base
+
+    def billing(self, drop=(), **cfg):
+        return probes.parse_grok_billing(self.answer(drop, **cfg))
+
+    @staticmethod
+    def reset(reading):
+        return next(iter(reading["details"].values()))[0]["reset"]
+
+    def test_weekly_percent_used_and_reset(self):
+        r = self.billing()
+        self.assertEqual(r["windows"], {"weekly": 72.5})
+        self.assertEqual(r["details"]["weekly"][0]["reset"], "2026-12-14T09:00:00.000000+00:00")
+        self.assertEqual(goals_mod.parse_reset(r["details"]["weekly"][0]["reset"], NOW_TS),
+                         dt.datetime(2026, 12, 14, 9, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+
+    def test_the_example_pool_is_probed(self):
+        st = states(picks_mod.load_picks(EXAMPLE))
+        self.assertEqual(st["grok"]["left"], 72.5)
+        self.assertEqual(st["grok"]["source"], "grok")
+
+    def test_period_labels(self):
+        self.assertEqual(self.billing(currentPeriod={"type": "USAGE_PERIOD_TYPE_MONTHLY", "end": ""})["windows"],
+                         {"monthly": 72.5})
+        self.assertEqual(self.billing(currentPeriod={"type": "USAGE_PERIOD_TYPE_FORTNIGHT"})["windows"],
+                         {"fortnight": 72.5})
+        for unnamed in ({"type": "USAGE_PERIOD_TYPE_UNSPECIFIED"}, {"type": ""}, {"type": None}, {"type": 3}, {}):
+            self.assertEqual(self.billing(currentPeriod=unnamed)["windows"], {"plan": 72.5}, msg=unnamed)
+        self.assertEqual(self.billing(creditUsagePercent=0)["windows"], {"weekly": 100.0})
+        self.assertEqual(self.billing(creditUsagePercent=130.0)["windows"], {"weekly": 0.0})
+
+    def test_the_billing_cycle_end_is_the_reset_only_without_a_period(self):
+        weekly = {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-07T09:00:00Z"}
+        self.assertEqual(self.reset(self.billing(currentPeriod=weekly, billingPeriodEnd=self.CYCLE_END)), "")
+        self.assertEqual(self.reset(self.billing(currentPeriod=dict(weekly, end=None), billingPeriodEnd=self.CYCLE_END)), "")
+        self.assertEqual(self.reset(self.billing(currentPeriod=dict(weekly, end=1796900000))), "")
+        self.assertEqual(self.reset(self.billing(currentPeriod="weekly", billingPeriodEnd=self.CYCLE_END)), "")
+        for no_period in (self.billing(currentPeriod=None, billingPeriodEnd=self.CYCLE_END),
+                          self.billing(drop=("currentPeriod",), billingPeriodEnd=self.CYCLE_END)):
+            self.assertEqual(no_period["windows"], {"plan": 72.5})
+            self.assertEqual(self.reset(no_period), self.CYCLE_END)
+        self.assertEqual(self.reset(self.billing(drop=("currentPeriod", "billingPeriodEnd"))), "")
+        # An unknown reset gives `goal spend --by reset` and the pace nothing to go on, rather than the cycle's end.
+        st = states(picks_mod.load_picks(EXAMPLE), grok=self.answer(currentPeriod=weekly, billingPeriodEnd=self.CYCLE_END))
+        self.assertEqual(st["grok"]["left"], 72.5)
+        self.assertIsNone(st["grok"]["windows"][0]["reset_ts"])
+        self.assertIsNone(probes.binding_reset(st["grok"]))
+
+    def test_on_demand_spend_and_negative_percents_are_unknown(self):
+        # The on-demand cap is pay-as-you-go money, not the plan: cap 200 with 0 used is not 100% left.
+        for cfg in (dict(creditUsagePercent=None, onDemandCap={"val": 200}, onDemandUsed={"val": 0}),
+                    dict(creditUsagePercent=None, onDemandCap={"val": 200}, onDemandUsed={"val": 50}),
+                    dict(creditUsagePercent=-5.0), dict(creditUsagePercent={"val": -0.5})):
+            with self.assertRaisesRegex(ValueError, "no usage percent", msg=cfg):
+                self.billing(**cfg)
+        with self.assertRaisesRegex(ValueError, "no usage percent"):
+            self.billing(drop=("creditUsagePercent",))
+
+    def test_no_percent_is_unknown_not_full(self):
+        for bad in (dict(creditUsagePercent=None), dict(creditUsagePercent=float("nan")),
+                    dict(creditUsagePercent="16"), dict(creditUsagePercent=True)):
+            with self.assertRaises(ValueError, msg=bad):
+                self.billing(**bad)
+        for bad in (None, {}, {"config": None}, []):
+            with self.assertRaises(ValueError):
+                probes.parse_grok_billing(bad)
+        st = states(picks_mod.load_picks(EXAMPLE), grok=ValueError("grok billing gave no usage percent"))
+        self.assertIsNone(st["grok"]["left"])
+        self.assertIn("failed", st["grok"]["warn"])
+
+    def test_probe_asks_for_billing_and_reads_errors(self):
+        seen = []
+        def fake(argv, msgs, want_id, timeout, what, env=None):
+            seen.append((argv[1:], [m["method"] for m in msgs], want_id, what, env))
+            return {"id": 2, "result": json.loads((FIX / "grok_billing.json").read_text(encoding="utf-8"))}
+        with mock.patch.object(probes, "_jsonrpc_stdio", fake):
+            self.assertEqual(probes.probe_grok()["windows"], {"weekly": 72.5})
+        [(args, methods, want_id, what, env)] = seen
+        self.assertEqual((args, methods, want_id, what),
+                         (["agent", "--no-leader", "stdio"], ["initialize", "_x.ai/billing"], 2, "grok agent stdio"))
+        self.assertEqual(env["GROK_DISABLE_AUTOUPDATER"], "1")
+        self.assertTrue(set(os.environ) <= set(env))  # the rest of the environment is passed on
+        for err, text in (({"code": -32601, "message": "Method not found"}, "update grok"),
+                          ({"code": -32000, "message": "not signed in"}, "not signed in")):
+            with mock.patch.object(probes, "_jsonrpc_stdio", lambda *a, **k: {"id": 2, "error": err}):
+                with self.assertRaisesRegex(RuntimeError, text):
+                    probes.probe_grok()
+
+    def test_a_grok_that_stops_at_once_shows_why(self):
+        real = probes._jsonrpc_stdio
+        stops = (
+            # A grok from before --no-leader: clap's usage error, which ends with a pointer to --help.
+            ("error: unexpected argument '--no-leader' found\n\nUsage: grok agent [OPTIONS] [COMMAND]\n\n"
+             "For more information, try '--help'.\n", 2,
+             "grok agent stdio exited without an answer: error: unexpected argument '--no-leader' found; "
+             "update grok or set a manual budget"),
+            # A current grok that cannot start: its own reason, not a guess that it is too old.
+            ("error: failed to parse config.toml\n", 1,
+             "grok agent stdio exited without an answer: error: failed to parse config.toml; or set a manual budget"),
+            ("", 1, "grok agent stdio exited without an answer or an error message; "
+                    "check that `grok --version` works, or set a manual budget"),
+        )
+        for stderr, code, expected in stops:
+            def grok(argv, *a, **k):
+                child = f"import sys; sys.stderr.write({stderr!r}); sys.exit({code})"
+                return real([sys.executable, "-c", child], *a, **k)
+            t0 = time.monotonic()
+            with mock.patch.object(probes, "_jsonrpc_stdio", grok):
+                with self.assertRaises(RuntimeError) as cm:
+                    probes.probe_grok()
+            self.assertEqual(str(cm.exception), expected)
+            self.assertLess(time.monotonic() - t0, 10)  # not the 20 s timeout
+
+    def test_the_docs_name_the_command_the_probe_runs(self):
+        cmd = "grok agent --no-leader stdio"  # the argv test_probe_asks_for_billing_and_reads_errors pins
+        for doc in (ROOT / "README.md", EXAMPLE, ROOT / "docs" / "COMPATIBILITY.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertIn(cmd, text, doc.name)
+            self.assertNotIn("grok agent stdio", text, doc.name)
+
+
+class StdioServer(unittest.TestCase):
+    """The JSON-RPC stdio exchange the codex and grok probes share, against small Python servers."""
+    ASK = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"}]
+
+    def rpc(self, code, timeout=20, msgs=None, want_id=1, what="test server"):
+        return probes._jsonrpc_stdio([sys.executable, "-c", code], msgs or self.ASK, want_id, timeout, what)
+
+    def test_returns_the_wanted_reply(self):
+        server = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m: continue\n"
+            "    print('not json', flush=True)\n"
+            "    print(json.dumps({'id': m['id'], 'result': {'echo': m['method']}}), flush=True)\n"
+        )
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"}, {"jsonrpc": "2.0", "method": "note"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ask"}]
+        self.assertEqual(self.rpc(server, msgs=msgs, want_id=2)["result"], {"echo": "ask"})
+
+    def test_a_silent_server_times_out(self):
+        with self.assertRaisesRegex(TimeoutError, "silent server gave no answer in 1s"):
+            self.rpc("import sys; sys.stdin.read()", timeout=1, what="silent server")
+
+    def test_a_server_that_ignores_end_of_input_is_stopped_at_the_timeout(self):
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, "gave no answer in 1s"):
+            self.rpc("import sys, time; sys.stdin.read(); time.sleep(60)", timeout=1)
+        # Waiting for the server to end would take a minute; slow runners get plenty of room.
+        self.assertLess(time.monotonic() - t0, 1 + 5)
+
+    def test_a_server_that_exits_at_once_is_reported_at_once(self):
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(EOFError, "test server exited without an answer") as cm:
+            self.rpc("import sys; sys.exit(2)", timeout=30)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual((str(cm.exception), cm.exception.stderr), ("test server exited without an answer", []))
+
+    def test_a_server_that_exits_at_once_says_why(self):
+        # Its stderr is read: the reason is the last line that mentions an error, not the "try --help" after it.
+        server = ("import sys\n"
+                  "print('loading config', file=sys.stderr)\n"
+                  "print('error: failed to parse config.toml', file=sys.stderr)\n"
+                  "print(file=sys.stderr)\n"
+                  "print(\"For more information, try '--help'.\", file=sys.stderr)\n"
+                  "sys.exit(1)\n")
+        with self.assertRaises(EOFError) as cm:
+            self.rpc(server, timeout=30)
+        self.assertEqual(str(cm.exception), "test server exited without an answer: error: failed to parse config.toml")
+        self.assertEqual(cm.exception.stderr, ["loading config", "error: failed to parse config.toml",
+                                               "For more information, try '--help'."])
+        with self.assertRaises(EOFError) as cm:
+            self.rpc("import sys; sys.exit('no such account')", timeout=30)  # no error word: the last line
+        self.assertEqual(str(cm.exception), "test server exited without an answer: no such account")
+
+    def test_a_chatty_server_is_drained_and_only_its_last_lines_are_kept(self):
+        # Megabytes of stderr, more than a pipe holds: an undrained pipe would stall the server until the timeout.
+        chatter = "for i in range(20000): print('log line', i, 'x' * 100, file=sys.stderr)\n"
+        answer = ("import json, sys\n" + chatter +
+                  "sys.stdin.readline()\n"
+                  "print(json.dumps({'id': 1, 'result': 'ok'}), flush=True)\n")
+        self.assertEqual(self.rpc(answer, timeout=20)["result"], "ok")
+        exits = "import sys\n" + chatter + "print('fatal: ' + 'y' * 1000, file=sys.stderr)\nsys.exit(1)\n"
+        with self.assertRaises(EOFError) as cm:
+            self.rpc(exits, timeout=20)
+        said = cm.exception.stderr
+        self.assertEqual((len(said), said[-2]), (20, "log line 19999 " + "x" * 100))
+        self.assertEqual(said[-1], ("fatal: " + "y" * 1000)[:300])
+        self.assertTrue(str(cm.exception).endswith(said[-1]))
+
+    def test_a_server_that_answered_may_finish_shutting_down(self):
+        # grok needs about 0.7 s after end of input to shut down cleanly; a kill at once would cut that off.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "shut-down"
+            server = (
+                "import json, sys, time\n"
+                "sys.stdin.readline()\n"
+                "print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+                "sys.stdin.read()\n"
+                "time.sleep(0.3)\n"
+                f"open({str(marker)!r}, 'w').close()\n"
+            )
+            t0 = time.monotonic()
+            self.rpc(server)
+            took = time.monotonic() - t0
+            self.assertTrue(marker.exists(), "the server was killed before it finished shutting down")
+        self.assertLess(took, 1.5 + 3)  # the wait ends when the server does; slow runners get room
+
+    def test_what_the_server_started_is_stopped_too(self):
+        # Like the npm grok, a wrapper whose real process shares its output; this one also ignores end of input.
+        # On Windows npm's grok.cmd runs node, which runs the real binary: only taskkill /T reaches them, and
+        # only the process group does on POSIX. Killing just the server would leave its child running.
+        server = (
+            "import json, subprocess, sys, time\n"
+            "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'id': 1, 'result': {'pid': kid.pid}}), flush=True)\n"
+            "sys.stdin.read()\n"
+            "time.sleep(60)\n"
+        )
+        t0 = time.monotonic()
+        pid = self.rpc(server)["result"]["pid"]
+        self.assertLess(time.monotonic() - t0, 15)
+        deadline = time.monotonic() + 10
+        while _running(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        alive = _running(pid)
+        if alive:  # do not leave it behind when this fails
+            _stop(pid)
+        self.assertFalse(alive, "the server's child outlived the call")
+
+
 class CodexWindows(unittest.TestCase):
     def test_weekly_only_in_primary_slot(self):
         raw = {"primary": {"windowDurationMins": 10080, "usedPercent": 12, "resetsAt": 100},
@@ -84,6 +368,23 @@ class CodexWindows(unittest.TestCase):
             result = probes.parse_codex_limits({"rateLimits": {"primary": limit}})
             self.assertEqual(list(result["windows"].values()), [95])
             self.assertFalse({"5h", "weekly"}.intersection(result["windows"]))
+
+    def test_probe_asks_for_rate_limits_and_reads_errors(self):
+        seen = []
+        def fake(argv, msgs, want_id, timeout, what, env=None):
+            seen.append((argv[1:], [(m.get("id"), m["method"]) for m in msgs], want_id, what, env))
+            return {"id": 2, "result": json.loads((FIX / "codex_limits.json").read_text(encoding="utf-8"))}
+        with mock.patch.object(probes, "_jsonrpc_stdio", fake):
+            r = probes.probe_codex()
+        self.assertEqual((r["windows"], r["credits"]), ({"5h": 100.0, "weekly": 0.0}, 12500.0))
+        self.assertIn("credits", r["note"])
+        self.assertEqual(seen, [(["app-server"],
+                                 [(1, "initialize"), (None, "initialized"), (2, "account/rateLimits/read")],
+                                 2, "codex app-server", None)])
+        for err, text in (({"code": -32000, "message": "not logged in"}, "not logged in"), ({}, "codex error")):
+            with mock.patch.object(probes, "_jsonrpc_stdio", lambda *a, **k: {"id": 2, "error": err}):
+                with self.assertRaisesRegex(RuntimeError, text):
+                    probes.probe_codex()
 
 
 class Parsers(unittest.TestCase):
@@ -258,19 +559,21 @@ class Routing(unittest.TestCase):
         self.assertEqual(st["claude"]["left"], 90.0)
 
     def test_manual_budget(self):
-        st = states(self.picks, budgets={"grok": {"left": "10", "set_on": "2026-12-08"}})
+        manual = manual_grok(self.picks)
+        st = states(manual, budgets={"grok": {"left": "10", "set_on": "2026-12-08"}})
         self.assertEqual(st["grok"]["left"], 10.0)
-        picks = dict(self.picks, roles={"x": ["grok", "opus"]})
+        picks = dict(manual, roles={"x": ["grok", "opus"]})
         self.assertEqual(router.route("x", picks, st)["model"], "opus")
 
     def test_stale_budget_warns(self):
-        st = states(self.picks, budgets={"grok": {"left": "80", "set_on": "2026-11-01"}})
+        st = states(manual_grok(self.picks), budgets={"grok": {"left": "80", "set_on": "2026-11-01"}})
         self.assertIn("days old", st["grok"]["warn"])
 
     def test_no_budget_is_unknown_but_allowed(self):
-        st = states(self.picks)
+        manual = manual_grok(self.picks)
+        st = states(manual)
         self.assertIsNone(st["grok"]["left"])
-        picks = dict(self.picks, roles={"x": ["grok"]})
+        picks = dict(manual, roles={"x": ["grok"]})
         r = router.route("x", picks, st)
         self.assertEqual((r["model"], r["why"]), ("grok", "usage unknown"))
 
@@ -1036,6 +1339,25 @@ class InstallLifecycle(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=True,
             )
             self.assertTrue((foreign / ".runplan-managed").exists())
+
+    def test_doctor_points_an_older_picks_file_at_the_grok_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            picks = Path(td) / "picks.ini"
+            text = EXAMPLE.read_text(encoding="utf-8")
+            older = text.replace("probe   = grok", "probe   = manual")
+            self.assertNotEqual(older, text)
+            picks.write_text(older, encoding="utf-8")
+            hints = lambda installed: installer.doctor(installed_fn=installed, picks_path=picks)["hints"]
+            [hint] = hints(lambda b: True)
+            self.assertIn("probe = grok", hint)
+            self.assertEqual(hints(lambda b: b != "grok"), [])  # no grok on PATH, nothing to switch to
+            out = io.StringIO()
+            with mock.patch.object(installer.shutil, "which", lambda b, *a, **k: "/bin/grok" if b == "grok" else None), \
+                    contextlib.redirect_stdout(out):
+                cli.main(["doctor", "--no-probes", "--picks", str(picks)])
+            self.assertIn(f"hint: {hint}", out.getvalue())
+            picks.write_text(text, encoding="utf-8")
+            self.assertEqual(hints(lambda b: True), [])
 
 
 if __name__ == "__main__":
